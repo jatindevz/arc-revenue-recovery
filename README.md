@@ -25,14 +25,19 @@ checkable:
 
 ## Run it
 
-No credentials needed. No network needed.
-
 ```bash
+git clone https://github.com/jatindevz/arc-revenue-recovery.git
+cd arc-revenue-recovery
 make demo
 ```
 
-That creates a virtualenv, fits the recoverability model on a temporal split,
-runs a 600-event recovery batch, and prints the evaluation. Then:
+No credentials. `make setup` needs the network to install six pinned
+dependencies; after that nothing in the default path makes an outbound call.
+Python 3.11 or newer.
+
+`make demo` creates a virtualenv, fits the recoverability model on a temporal
+split of 6,000 simulated events, runs a 600-event recovery batch, and prints the
+evaluation. Roughly two minutes, most of it pip. Then:
 
 ```bash
 export ARC_ADMIN_TOKEN=$(openssl rand -hex 16)
@@ -46,11 +51,20 @@ with the DLT metadata that authorised them, the LLM proposals waiting for a huma
 to promote them into the rulebook, and a per-event decision trace listing every
 candidate action with its expected value and the gates that fired.
 
+The admin surface refuses to start without that token, because it can trigger a
+batch. There is no default value and no way to disable the check.
+
 Or with Docker:
 
 ```bash
 ARC_ADMIN_TOKEN=$(openssl rand -hex 16) docker compose up --build
 ```
+
+To raise fidelity, copy `.env.example` to `.env` and add an LLM key
+(`gemini` and `groq` have free tiers) and/or a Razorpay **test-mode** key. With
+neither, the LLM layer falls back to a deterministic stub and the gateway to a
+simulator, and every command above still works. A live `rzp_live_` key is
+rejected at startup.
 
 Other entry points: `make test` (168 tests), `make compare` (does the AI earn its
 keep?), `make replay ID=pay_...` (reconstruct one past decision),
@@ -277,6 +291,16 @@ llm calls / cache hits / errors        24 / 10 / 0
 ```
 
 Roughly ₹109,000 of that gross figure came back on its own. ARC does not claim it.
+
+**Your numbers will differ, and here is why.** `make demo` runs 600 events with
+no LLM key, which is the configuration a reviewer gets by default. On a clean
+clone that produces `+19.6%` lift per payment and `+12.25%` in value-recovery
+rather than the figures above — lower, because with no LLM configured the
+sponsor-bank return codes that the deterministic layers cannot parse are
+diagnosed as `llm_unavailable` and routed to a human instead of being acted on.
+54 of 600 events took that path. That gap is the LLM layer's contribution, and it
+is visible in the run output as `diagnosis via llm_unavailable`. Add a free
+Gemini or Groq key to `.env` and it closes.
 
 And `make compare`, which runs the same batch with and without the AI:
 

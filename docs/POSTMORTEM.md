@@ -311,6 +311,32 @@ variable. Noting it because unreadable code that passes tests is still a defect.
 
 ---
 
+## What was verified from a clean clone
+
+Because "it works on my machine" is not a claim. After publishing, I cloned the
+public repository into an empty directory with no `.env`, no pre-fitted model and
+no credentials of any kind, and ran the path a reviewer takes:
+
+| step | result |
+|---|---|
+| `make setup` | six pinned dependencies installed, no build failures |
+| `make test` | 168 passed in 34s |
+| `make demo` | trained on 6,000 events, ran 600, audit chain VERIFIED |
+| `make verify` | 601 rows, chain verified from genesis |
+| tamper `seq=5`, re-verify | `chain BROKEN — seq=5 row_hash mismatch`, exit 1 |
+| compliance SQL on the outbox | 0 of 307 messages outside the permitted window |
+| `make replay ID=…` | full trace: diagnosis layer, EV, gates, DLT template, body |
+| `make serve` + `curl` | console served, `/admin/*` 401 without token, 200 with |
+| `/admin/audit/verify` | `{"rows":601,"verified":true}` |
+
+Two things that run differently on a clean clone, both by design: with no LLM key
+configured, 54 of the 600 events were diagnosed `llm_unavailable` and routed to a
+human rather than guessed at, which lowers measured lift to +19.6% per payment;
+and the persisted run was still visible in `/admin/summary` after a server
+restart, which is the state-reconstruction path rather than an in-memory cache.
+
+---
+
 ## What is unverified
 
 Stating this rather than letting a reviewer discover it.
