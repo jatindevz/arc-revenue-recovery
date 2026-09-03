@@ -37,7 +37,7 @@ from arc.config import Settings, load_settings
 from arc.detect.webhook import WebhookAuthError, verify_bearer, verify_signature
 from arc.diagnose.scorer import RecoverabilityScorer
 from arc.diagnose.taxonomy import validate_taxonomy
-from arc.measure.evaluate import evaluate
+from arc.measure.evaluate import Observation, evaluate
 from arc.pipeline import Downtime, RunContext, build_run_context, process_webhook, run_batch
 from arc.store import Store, utcnow
 
@@ -465,10 +465,99 @@ def batch_status(job_id: str, st: ServiceState = Depends(require_admin)) -> dict
     return job
 
 
+def _evaluation_from_store(st: ServiceState) -> dict[str, Any] | None:
+    """Rebuild the evaluation from persisted rows.
+
+    The in-memory job registry is lost on restart, so a reviewer who runs
+    ``make demo`` and then ``make serve`` would otherwise open the console to empty
+    cards despite a completed batch sitting in the database. The evaluation is a
+    pure function of stored observations, so it can simply be recomputed.
+    """
+    from arc.enums import Arm
+
+    rows = st.store.query(
+        "SELECT o.event_id, o.arm, o.outcome, o.recovered_paise, o.intervention_cost_paise,"
+        " e.amount_paise, d.failure_class, d.source, d.needs_human, dc.action"
+        " FROM outcomes o"
+        " JOIN events e ON e.event_id = o.event_id"
+        " LEFT JOIN diagnoses d ON d.event_id = o.event_id"
+        " LEFT JOIN decisions dc ON dc.event_id = o.event_id"
+    )
+    if not rows:
+        return None
+
+    observations = [
+        Observation(
+            event_id=r["event_id"],
+            arm=Arm(r["arm"]),
+            amount_paise=int(r["amount_paise"]),
+            recovered=r["outcome"] == "recovered",
+            recovered_paise=int(r["recovered_paise"] or 0),
+            intervention_cost_paise=int(r["intervention_cost_paise"] or 0),
+            acted=r["action"] not in {None, "no_action", "human_review"},
+            failure_class=r["failure_class"] or "unknown",
+            diagnosis_source=r["source"] or "default",
+            uplift_source="model" if st.scorer.available else "prior",
+            needs_human=bool(r["needs_human"]) or r["action"] == "human_review",
+        )
+        for r in rows
+    ]
+    evaluation = evaluate(
+        observations,
+        margin_rate=float(st.settings.policy.get("economics", {}).get("margin_rate", 1.0)),
+        bootstrap_iterations=int(
+            st.settings.policy.get("experiment", {}).get("bootstrap_iterations", 2000)
+        ),
+        confidence=float(
+            st.settings.policy.get("experiment", {}).get("confidence_level", 0.95)
+        ),
+        seed=st.settings.seed,
+    )
+    actions = {
+        r["action"]: r["n"]
+        for r in st.store.query("SELECT action, COUNT(*) AS n FROM decisions GROUP BY action")
+    }
+    reasons = {
+        r["reason_code"]: r["n"]
+        for r in st.store.query(
+            "SELECT reason_code, COUNT(*) AS n FROM decisions GROUP BY reason_code"
+        )
+    }
+    chain_ok, chain_problem = st.store.verify_audit_chain()
+    run = st.store.one(
+        "SELECT run_id FROM runs WHERE finished_at IS NOT NULL ORDER BY started_at DESC LIMIT 1"
+    )
+    return {
+        "job_id": run["run_id"] if run else "reconstructed",
+        "status": "completed",
+        "started_at": "",
+        "source": "reconstructed from the database",
+        "processed": len(observations),
+        "total": len(observations),
+        "evaluation": evaluation.as_dict(),
+        "action_counts": actions,
+        "reason_counts": reasons,
+        # Per-batch LLM usage is not persisted; the run-level source breakdown in
+        # the evaluation is the durable record of what the model contributed.
+        "llm_usage": {"calls": 0, "cache_hits": 0, "errors": 0},
+        "scorer_metrics": st.scorer.metrics,
+        "gateway_mode": st.settings.gateway_mode(),
+        "dry_run": st.settings.dry_run,
+        "breaker_tripped": False,
+        "breaker_reason": None,
+        "audit_chain_ok": chain_ok,
+        "audit_chain_problem": chain_problem,
+    }
+
+
 @app.get("/admin/batches")
 def batch_list(st: ServiceState = Depends(require_admin)) -> dict[str, Any]:
     with st.lock:
         jobs = sorted(st.jobs.values(), key=lambda j: j["started_at"], reverse=True)
+    if not any(j["status"] == "completed" for j in jobs):
+        reconstructed = _evaluation_from_store(st)
+        if reconstructed:
+            jobs = jobs + [reconstructed]
     return {"jobs": jobs[:25]}
 
 

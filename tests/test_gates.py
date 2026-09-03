@@ -447,6 +447,47 @@ def test_every_scheduled_message_in_a_real_batch_lands_inside_its_window(
     assert not offenders, f"{len(offenders)} messages scheduled outside the window: {offenders[:5]}"
 
 
+def test_a_template_is_only_eligible_for_the_action_it_is_registered_for(
+    settings, make_event, diagnosis
+):
+    """The mismatch that prompted ``applies_to_actions``.
+
+    A pre-debit notification and a payment-link nudge are different messages with
+    different regulatory jobs. Resolution keyed on failure class alone let the
+    compliant ``prenotify_then_debit`` path fall back to "your payment did not go
+    through, complete it here" — registered, well-formed, inside its window, and not
+    the notice RBI requires.
+    """
+    ctx = ctx_for(settings, recurring(make_event()), diagnosis())
+    name, spec = C.template_for(ctx, ActionType.PRENOTIFY_THEN_DEBIT)
+    assert name and spec
+    assert ActionType.PRENOTIFY_THEN_DEBIT.value in spec["applies_to_actions"]
+    assert "retry_date" in spec["variables"], (
+        "a pre-debit notice must be able to state when the debit will happen"
+    )
+
+
+def test_every_candidate_contact_action_has_a_registered_template(settings, make_event, diagnosis):
+    """A candidate with no eligible template is a dead option in the policy.
+
+    It is not a compliance hole — the gate blocks it — but it silently narrows the
+    engine's choices, and it will not show up as a failure anywhere. This test fails
+    the moment someone adds a candidate action without registering copy for it.
+    """
+    from arc.decide.policy import ACTION_CHANNEL, CANDIDATES
+
+    uncovered = []
+    for failure_class, actions in CANDIDATES.items():
+        for action in actions:
+            if not C._is_contact(ACTION_CHANNEL[action]):
+                continue
+            diag = diagnosis(failure_class, Retryability.CUSTOMER_ACTION_REQUIRED)
+            ctx = ctx_for(settings, make_event(), diag)
+            if not C.template_for(ctx, action)[0]:
+                uncovered.append((failure_class.value, action.value))
+    assert not uncovered, f"candidate actions with no registered template: {uncovered}"
+
+
 def test_an_unlisted_message_category_fails_closed(settings, make_event, diagnosis):
     """A category nobody listed must be restricted, not exempt.
 

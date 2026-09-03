@@ -162,8 +162,28 @@ variables, unfilled placeholders and length overflow rather than downgrading to 
 warning.
 
 And the category is pinned by the template, not chosen at send time. If the code
-could pick the category, the quiet-hours rules would be gameable: label a promotion
+could pick the category, the time bands would be gameable: label a promotion
 "transactional" and send it at 3am.
+
+### A template is registered for a purpose, not just for a topic
+
+Each template declares `applies_to_actions` as well as `applies_to_classes`, and
+both must match. This is not decoration. A pre-debit notification and a
+payment-link nudge are different messages with different regulatory jobs, and
+resolving on failure class alone let a compliant `prenotify_then_debit` decision
+borrow the copy of a payment-link nudge — a message reading "complete your payment
+here" where the regulation requires "we will debit Rs X on date Y". Both conditions
+are now required, and a test asserts every candidate action in the policy has a
+template registered for it. `docs/POSTMORTEM.md` §6 has the detail.
+
+### The gates judge the decision moment; the send happens later
+
+`enforce_send_window` re-projects the final scheduled time into the permitted
+window after all deferrals are combined. Without it, a deferral computed at decision
+time said nothing about whether decision-time-plus-24-hours was inside the window,
+and 64 service messages in one batch were queued for 01:00 IST with every gate
+reporting compliant. The invariant is now asserted against the outbox table itself,
+not only against the function meant to enforce it. `docs/POSTMORTEM.md` §5.
 
 ### Category assignment, and why a failure notice is transactional
 

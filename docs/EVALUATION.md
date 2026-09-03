@@ -173,26 +173,31 @@ counterfactual either way.
 ```
 treatment / control                    322 / 78
 control recovery (organic, by value)   11.54%
-treatment recovery (by value)          35.33%
+treatment recovery (by value)          36.37%
 
-lift per payment                       +23.51%   95% CI [+14.27%, +32.06%]   p = 0.0001
-lift in value-recovery                 +23.79%   95% CI [+10.02%, +36.22%]
+lift per payment                       +23.51%   95% CI [+14.31%, +32.10%]   p = 0.0001
+lift in value-recovery                 +24.82%   95% CI [+10.73%, +37.26%]
 
-gross recovered                        ₹332,993.27
-INCREMENTAL recovered                  ₹224,200.30
-intervention spend                     ₹86.05
-wasted spend                           ₹11.03
-net margin @ 35%                        ₹78,384.05
-actions executed                       270
-escalated to a human                   19
+gross recovered                        ₹342,727.04
+INCREMENTAL recovered                  ₹233,934.07
+intervention spend                     ₹85.30
+wasted spend                           ₹10.94
+net margin @ 35%                        ₹81,791.62
+return on spend                        958.9x     (read the note below)
+actions executed                       267
+escalated to a human                   22
 
 diagnosis via reason_exact             352  (88.0%)
-diagnosis via llm (accepted)            30  ( 7.5%)
+diagnosis via llm (accepted)            26  ( 6.5%)
 diagnosis via tuple_match               14  ( 3.5%)
-diagnosis via llm (refused, low conf)    3  ( 0.8%)
-diagnosis via llm (abstained)            1  ( 0.2%)
+diagnosis via llm (refused / abstained)  8  ( 2.0%)
 llm calls / cache hits / errors        24 / 10 / 0
 ```
+
+An earlier run of the same batch recorded one LLM transport failure, which degraded
+cleanly: the event went to the human queue and the batch completed. That is designed
+behaviour rather than a lucky outcome, and it is why the error counter is in the
+report at all.
 
 Note the gap between gross and incremental: roughly ₹109,000 of the gross figure
 came back on its own. Only the incremental number is ARC's, and it is the one the
@@ -206,13 +211,26 @@ The suppression breakdown for the same run, which is the other half of the story
 ```
 holdout_control                        78    (by design)
 blocked_dnc                            11
-blocked_prenotification_required        9    (recurring debit; notify first)
+blocked_prenotification_required       10    (recurring debit; notify first)
 deferred_quiet_hours                    4    (rescheduled, not dropped)
-deferred_contact_cap_24h                4
 ev_below_floor                          2
 blocked_no_sms_consent                  2
+deferred_contact_cap_24h                2
 blocked_no_whatsapp_consent             1
+blocked_contact_cap_7d                  1
 ```
+
+200 messages were rendered into the outbox, and **zero** non-transactional messages
+are scheduled outside 10:00–21:00 IST. That invariant is asserted directly against
+the outbox table by a test, not only against the function meant to enforce it —
+because the first version of this system queued 64 service messages for 01:00 IST
+while every gate reported compliant. See `docs/POSTMORTEM.md` §5.
+
+Every template also resolves to exactly the action it is registered for on this run:
+`prenotify_then_debit` produced 81 decisions and 81 mandate-notice messages, with no
+substitutions. That correspondence is the check that caught a compliant decision
+being queued with a payment-link body instead of a pre-debit notice
+(`docs/POSTMORTEM.md` §6).
 
 ## On that ROI figure
 

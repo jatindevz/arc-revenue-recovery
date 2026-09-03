@@ -52,7 +52,7 @@ Or with Docker:
 ARC_ADMIN_TOKEN=$(openssl rand -hex 16) docker compose up --build
 ```
 
-Other entry points: `make test` (157 tests), `make compare` (does the AI earn its
+Other entry points: `make test` (168 tests), `make compare` (does the AI earn its
 keep?), `make replay ID=pay_...` (reconstruct one past decision),
 `make verify` (recompute the audit chain), `make doctor` (what is configured).
 
@@ -149,20 +149,21 @@ net margin. If the AI does not pay for itself, that command says so.
 ```
 treatment / control                    322 / 78
 control recovery (organic, by value)   11.54%      <- what happens with no ARC
-treatment recovery (by value)          35.33%
+treatment recovery (by value)          36.37%
 
-lift per payment                       +23.51%   95% CI [+14.27%, +32.06%]   p = 0.0001
-lift in value-recovery                 +23.79%   95% CI [+10.02%, +36.22%]
+lift per payment                       +23.51%   95% CI [+14.31%, +32.10%]   p = 0.0001
+lift in value-recovery                 +24.82%   95% CI [+10.73%, +37.26%]
 
-gross recovered                        ₹332,993.27  <- the flattering number
-INCREMENTAL recovered                  ₹224,200.30  <- the true one
-wasted spend                           ₹11.03       <- spent on people who'd have paid
-net margin @ 35% contribution           ₹78,384.05
-escalated to a human                   19           <- no silent guesses
+gross recovered                        ₹342,727.04  <- the flattering number
+INCREMENTAL recovered                  ₹233,934.07  <- the true one
+wasted spend                           ₹10.94       <- spent on people who'd have paid
+net margin @ 35% contribution           ₹81,791.62
+escalated to a human                   22           <- no silent guesses
 
 diagnosis via deterministic rules      366  (91.5%)
-diagnosis via the LLM, accepted         30  ( 7.5%)
-diagnosis via the LLM, refused          4   ( 1.0%)
+diagnosis via the LLM, accepted         26  ( 6.5%)
+diagnosis via the LLM, refused           8  ( 2.0%)
+llm calls / cache hits / errors        24 / 10 / 0
 ```
 
 Roughly ₹109,000 of that gross figure came back on its own. ARC does not claim it.
@@ -260,5 +261,5 @@ src/arc/
   simulate/     event generator, randomised-exploration history
   store/        schema, migrations, hash-chained audit log
   api.py        HTTP service        console.py  operator console      cli.py  commands
-tests/          157 tests
+tests/          168 tests
 ```

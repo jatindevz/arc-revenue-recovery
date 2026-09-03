@@ -281,10 +281,20 @@ def gate_contact_frequency(ctx: GateContext, action: ActionType, channel: Channe
 def template_for(ctx: GateContext, action: ActionType) -> tuple[str | None, dict[str, Any] | None]:
     """Resolve the registered template for an action.
 
-    Templates declare which failure classes they apply to, so the mapping is data
-    rather than a branch here. An action with no eligible registered template
-    cannot be sent at all under TCCCPR, which ``gate_registered_template``
-    enforces.
+    Two independent conditions, both required. A template must declare the
+    **action** it is registered for and the **failure class** it applies to.
+
+    The action condition was added after finding a real mismatch: for a recurring
+    ``issuer_declined_soft`` failure the engine chose ``prenotify_then_debit`` — the
+    compliant path — and then fell back to a template whose body reads "your payment
+    did not go through, complete it here". That is a payment-link nudge, not a
+    pre-debit notification, and RBI's notification has to state the upcoming debit
+    with its amount and date. The message would have been well-formed, registered,
+    inside its time window, and not the notice the regulation requires.
+
+    So a template is now only eligible for the purpose it was registered for, and an
+    action with no eligible template is blocked by ``gate_registered_template``
+    rather than sent with the wrong copy.
     """
     wanted_channel = {
         ActionType.NUDGE_WITH_PAYMENT_LINK: Channel.SMS,
@@ -295,6 +305,11 @@ def template_for(ctx: GateContext, action: ActionType) -> tuple[str | None, dict
     if wanted_channel is None:
         return None, None
 
+    def eligible(spec: dict[str, Any]) -> bool:
+        actions = spec.get("applies_to_actions") or []
+        classes = spec.get("applies_to_classes") or []
+        return action.value in actions and ctx.diagnosis.failure_class.value in classes
+
     preferred = {
         ActionType.NUDGE_WITH_PAYMENT_LINK: "payment_failed_retry_link",
         ActionType.NUDGE_UPDATE_INSTRUMENT: "update_instrument",
@@ -304,14 +319,13 @@ def template_for(ctx: GateContext, action: ActionType) -> tuple[str | None, dict
 
     templates = ctx.templates.get("templates") or {}
     spec = templates.get(preferred)
-    if spec and ctx.diagnosis.failure_class.value in (spec.get("applies_to_classes") or []):
+    if spec and eligible(spec):
         return preferred, spec
-    # Fall back to any registered template that covers this failure class on the
-    # same channel, rather than sending an unregistered message.
+    # Fall back only to another template registered for this same action and class.
     for name, candidate in templates.items():
         if candidate.get("channel") != wanted_channel.value:
             continue
-        if ctx.diagnosis.failure_class.value in (candidate.get("applies_to_classes") or []):
+        if eligible(candidate):
             return name, candidate
     return None, None
 

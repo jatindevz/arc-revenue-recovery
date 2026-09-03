@@ -180,7 +180,42 @@ the check that would have caught it on day one.
 
 ---
 
-## 6. Two statistics in the same report contradicted each other
+## 6. The right action, sent the wrong message
+
+**Symptom.** Reading one event's decision trace through the admin API, for a
+recurring `issuer_declined_soft` failure: the engine chose `prenotify_then_debit`,
+correctly, since a silent re-debit is not lawful. And the message it queued read
+*"your payment of Rs 25000 did not go through. Complete it here: <link>"*.
+
+**Cause.** Template resolution keyed on failure class alone. The preferred template
+for `prenotify_then_debit` is the mandate-notice one, which only declared
+`insufficient_funds` and `limit_exceeded` — so `issuer_declined_soft` fell through
+to the generic payment-link template on the same channel.
+
+**Why it matters.** RBI's pre-debit notification has to state the upcoming debit,
+with its amount and date. A payment link is a different message doing a different
+job. The send would have been registered, well-formed, inside its permitted window,
+fully audited, and not the notice the regulation requires.
+
+**Fix.** Every template now declares `applies_to_actions`, and both conditions are
+required: a template is eligible only for a purpose it is registered for *and* a
+failure class it covers. That is closer to how DLT registration actually works, and
+it makes the whole class of mismatch unreachable rather than caught case by case.
+The mandate notice now covers every class that can reach `prenotify_then_debit`, and
+an action with no eligible template is blocked rather than sent with borrowed copy.
+
+Tightening the rule then exposed three `(failure class, action)` pairs with no
+registered copy at all — a hard issuer decline routed to "update your instrument",
+and two alternate-method offers. Those were not a compliance hole, since the gate
+blocked them, but they were **dead options**: candidates the policy could never
+choose, silently narrowing the engine with nothing failing anywhere. Copy registered,
+and there is now a test that walks every candidate action in the policy and asserts a
+registered template exists, which fails the moment someone adds a candidate without
+registering a message for it.
+
+---
+
+## 7. Two statistics in the same report contradicted each other
 
 **Symptom.** One report showed `bootstrap 95% CI on lift [-8.15%, +27.39%]` — an
 interval spanning zero — directly above `p-value 0.0003 (distinguishable from
@@ -203,7 +238,7 @@ property rather than a surprise.
 
 ---
 
-## 7. I nearly concluded the LLM endpoint was down
+## 8. I nearly concluded the LLM endpoint was down
 
 The first connectivity check failed three times with HTTP 500 and logged
 `llm call failed after 3 attempts`. The endpoint was fine. I had called
@@ -219,7 +254,7 @@ to the same endpoint returned 200 immediately and settled it.
 
 ---
 
-## 8. Tests written against what I assumed the code did
+## 9. Tests written against what I assumed the code did
 
 The first version of the gate test suite failed on eleven of nineteen tests, and
 every failure was the test being wrong, not the code: guessed config key names
@@ -238,7 +273,7 @@ but not wired is a rule that silently does nothing.
 
 ---
 
-## 9. Smaller things
+## 10. Smaller things
 
 **Strict deprecation warnings broke test collection.** `filterwarnings =
 ["error::DeprecationWarning"]` is the right setting for our own code, but
