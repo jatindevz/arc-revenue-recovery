@@ -156,7 +156,7 @@ from `SIM_RECOVERY` in `src/arc/execute/gateway.py`. Those probabilities are
 learn them from observed outcomes, which is what makes the holdout comparison
 checkable against a known answer.
 
-What is real in a simulated run: the LLM calls, all 18 compliance gates, the
+What is real in a simulated run: the LLM calls, all 19 compliance gates, the
 idempotency guarantees, the audit chain, the message rendering, the cost
 arithmetic, the statistics. What is not real: whether the money came back.
 

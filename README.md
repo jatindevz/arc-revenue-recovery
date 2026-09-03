@@ -58,6 +58,116 @@ keep?), `make replay ID=pay_...` (reconstruct one past decision),
 
 ---
 
+## Verify it yourself
+
+Every claim on this page is checkable from a clean clone. These are the checks,
+in the order worth running them.
+
+**1. The test suite.** 168 tests, no network, no credentials.
+
+```bash
+make test
+```
+
+The interesting ones are adversarial rather than confirmatory:
+`tests/test_policy.py` injects a scorer that raises on call to prove the control
+arm is never scored, and a scorer that returns 0.99 uplift to prove a high score
+still cannot unlock a debit that the pre-notification rule forbids.
+`tests/test_gates.py` asserts one specific reason code per gate, plus two
+structural tests that fail if a gate is ever added without a reason code or if
+evaluation starts short-circuiting.
+
+**2. The audit chain is not decorative.**
+
+```bash
+make verify
+```
+
+Recomputes every hash from the genesis entry. Then break it deliberately and
+watch it fail:
+
+```bash
+sqlite3 data/runs/arc.db "UPDATE audit_log SET payload='{\"tampered\":true}' WHERE seq=5;"
+make verify                 # -> chain BROKEN — seq=5 row_hash mismatch (content altered)
+make clean && make run      # restore a good chain
+```
+
+**3. The compliance claim, checked against the artifact rather than the code.**
+Non-transactional messages must fall inside 10:00–21:00 IST. The outbox stores
+UTC, so the window is 04:30–15:30 UTC:
+
+```bash
+sqlite3 data/runs/arc.db \
+  "SELECT count(*) FROM outbox
+    WHERE category != 'transactional'
+      AND (time(send_after) < '04:30:00' OR time(send_after) >= '15:30:00');"
+```
+
+Expected: `0`. This check is here because it once returned 64 — see
+`docs/POSTMORTEM.md` §5. The gates were evaluated at decision time and the send
+was scheduled for later, so every gate reported compliant while the message was
+queued for 01:00 IST. Reading the code would not have caught it.
+
+**4. It cannot move real money.** The guard is the absence of the capability, not
+a flag:
+
+```bash
+grep -rn "rzp_live" src/                     # 4 hits, all of them the refusal path
+git grep -riE "twilio|gupshup|msg91" -- src/ # nothing: no transport exists
+make doctor                                  # what is actually wired
+```
+
+The four `rzp_live` hits are the prefix check, the gateway constructor's second
+refusal, and two strings explaining them. `tests/test_credentials.py` fails if
+anyone adds a live gateway adapter, and `tests/test_messaging.py` fails if a
+provider name ever appears in the send path.
+
+**5. One decision, end to end.** Pick any event id from the console or the
+report and reconstruct it:
+
+```bash
+make replay ID=pay_...
+```
+
+Prints the diagnosis and which of the five layers produced it, every candidate
+action with its expected value, which gates fired on each, why the winner won,
+and the exact message body with the DLT template and header that authorised it.
+
+**6. The AI's own cost/benefit.**
+
+```bash
+make compare
+```
+
+Same batch, same seed, run twice: once with the model and LLM, once with both
+removed. Prints the margin difference with inference cost charged against it.
+Run it twice — the baseline is byte-identical and the AI delta moves by a few
+hundred rupees, which is itself the finding: the LLM is not reproducible at
+temperature 0, so the honest claim is "a few percent", not a point estimate.
+
+**7. The HTTP surface, without the console.**
+
+```bash
+export ARC_ADMIN_TOKEN=$(openssl rand -hex 16)
+make serve &
+
+curl -s localhost:8080/healthz                                   # no auth, no DB
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/admin/summary   # 401
+curl -s -H "Authorization: Bearer $ARC_ADMIN_TOKEN" localhost:8080/admin/summary
+curl -s -X POST -H "Authorization: Bearer $ARC_ADMIN_TOKEN" \
+     -H 'content-type: application/json' -d '{"events":200}' \
+     localhost:8080/admin/batch
+```
+
+An unsigned or wrongly-signed webhook is rejected before the body is parsed:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:8080/webhooks/razorpay \
+     -H 'X-Razorpay-Signature: forged' -d '{"event":"payment.failed"}'   # 401
+```
+
+---
+
 ## What it does, in the order it does it
 
 ```
@@ -77,7 +187,7 @@ keep?), `make replay ID=pay_...` (reconstruct one past decision),
              calibrated model → P(recover | action) − P(recover | no action)
                                              ▼
   DECIDE     randomise into treatment / holdout ── control? stop here, record why
-             18 compliance and stopping gates ── Allow · Block · Defer
+             19 compliance and stopping gates ── Allow · Block · Defer
              EV = uplift × amount × margin − channel cost − annoyance cost
              argmax over permitted candidates, all candidates recorded
                                              ▼
