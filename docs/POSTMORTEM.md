@@ -1,0 +1,294 @@
+# Postmortem
+
+The brief asked for an honest account of what broke. This is it, in the order it
+happened, including the things that were my own fault and the one place where a
+resilience feature worked correctly and made a bug invisible.
+
+---
+
+## 1. I was handed a live Razorpay key and refused to use it
+
+**What happened.** Asked what credentials I needed, I asked for test-mode
+Razorpay keys. What came back was `rzp_live_...` plus its secret, pasted in plain
+text, with the instruction that the build had to be production-ready because
+reviewers would test it.
+
+**What I did.** I did not make a single authenticated call with it — not a read,
+not a balance check, nothing.
+
+**Why.** The argument is not abstract caution, it is the submission's own goal.
+This is a public repository. A reviewer clones it and runs the demo. If a live key
+were wired in, the first reviewer to run `make demo` would move real money out of
+a real merchant account, and the track bar explicitly asks for every money action
+to be bounded and gated. A live key in a public demo *is* the failure mode the
+track is about. The right answer to "make it production-ready" is production-grade
+controls, not production credentials.
+
+**What I did instead.** Encoded the refusal so it is enforced rather than
+promised:
+
+- `LiveKeyRefused` raised at config load on any `rzp_live_` prefix, and again in
+  `RazorpayTestGateway.__init__` so bypassing startup does not help;
+- `safety.require_live_key_rejection: true` in policy, and a test asserting it
+  ships `true`;
+- no live gateway adapter anywhere in the repo, plus a test that fails if one is
+  added — a flag can be flipped, missing code cannot;
+- the test-mode recovery path creates a **payment link** rather than re-debiting a
+  stored token, because silent re-charging of a saved instrument should not exist
+  in a public demo;
+- `check_razorpay_key` also rejects a whitespace-padded live key, because
+  `"  rzp_live_x\n"` from a copy-paste is a realistic input.
+
+The key and secret were pasted into a chat transcript, so they must be treated as
+compromised and rotated regardless of what this repo does with them. I said so at
+the time.
+
+---
+
+## 2. The bug that failed all 600 events — and the safety net that hid it
+
+**Symptom.** The first full batch run printed a complete, well-formatted report in
+which every number was zero: `events evaluated 0`, `treatment / control 0 / 0`.
+And, underneath it: `audit chain: VERIFIED`.
+
+**Cause.** `AttributeError: 'Diagnosis' object has no attribute '__dict__'`, on
+every single event. I had used `**obj.__dict__` to build modified copies of frozen
+dataclasses. `@dataclass(frozen=True, slots=True)` removes `__dict__` entirely —
+that is the point of `slots` — so the idiom cannot work. Four files, eight call
+sites: `pipeline.py`, `diagnose/llm_fallback.py` (×3), `llm/reply_parser.py` (×3),
+`execute/executor.py`.
+
+**Fix.** `dataclasses.replace()` at every site, which is the correct API for this
+and was correct all along.
+
+**The interesting part.** `run_batch` wraps each event in `try/except`, audits the
+failure, and continues, so that one malformed payload cannot abort a run and lose
+the recoverable revenue in the rest of the batch. That worked exactly as designed.
+It caught 600 consecutive identical exceptions, wrote 600 `event_error` audit rows,
+and produced a valid report and a verified audit chain.
+
+Which means **the isolation that made the system resilient also made a total
+failure look like a quiet day.** A batch where nothing worked is
+indistinguishable, in the headline report, from a batch where nothing needed
+doing. That is a worse failure mode than crashing, because a crash gets noticed.
+
+What I changed as a result:
+
+- the batch result carries an explicit error count, surfaced rather than buried;
+- `/metrics` exposes counters so a monitor can alert on an error rate rather than a
+  human reading a report;
+- the circuit breaker's existence is now load-bearing rather than defensive: a run
+  whose own executions are mostly failing should stop, not complete quietly.
+
+What I would still add with more time: a *sanity floor* on the run — if the ratio
+of ingested events to submitted events falls below a threshold, fail the run
+non-zero rather than reporting zeros. Per-event isolation without run-level
+alerting is a silent-failure machine.
+
+---
+
+## 3. My taxonomy was too good, so the LLM path never executed
+
+**Symptom.** I had planted two error reasons deliberately absent from
+`taxonomy.yaml` so the LLM fallback would be exercised on every run. Across 600
+events the LLM made **zero** calls. Every event resolved deterministically: 578 by
+exact reason, 22 by tuple match.
+
+**Cause.** The 22 were exactly my two planted reasons. Layer 2 matches on
+`(error.code, error.source, error.step)` with wildcards, and
+`GATEWAY_ERROR|issuer|*` caught both. Unmapping the *reason* was not enough — the
+tuple was still mapped, and correctly so.
+
+**Why this was hard to fix honestly.** The tempting fix is to remove the wildcard
+rules so the LLM fires. That would be sabotaging good engineering to justify a
+model, which is precisely the negative signal the judging criteria call out.
+
+**The real fix** was to find a signature class that genuinely escapes all three
+deterministic layers, and there is one: **mandate-return text from the NACH /
+e-mandate / UPI AutoPay feed.** Those returns do not come from Razorpay's payment
+error enum at all. They originate at the sponsor bank, travel back through NPCI,
+and carry whatever the destination bank's core system wrote — `"ARN 09 refer to
+remitter branch, funds position unclear at debit time"`. The code is outside the
+payments taxonomy by construction and the text is not something you can pre-write a
+regex for without having seen it.
+
+That is a better story than the one I planted, because it is the actual reason a
+recovery system needs a language model: the long tail is not in the gateway's
+documented enum, it is in the free text arriving from twelve different banks'
+core systems.
+
+---
+
+## 4. `dry_run: true` as the default was hiding the work
+
+**Symptom.** After the dataclass fix, the batch produced sensible recovery figures
+but `intervention spend ₹0.00`, `wasted spend ₹0.00`, `return on spend n/a`, and an
+empty outbox table.
+
+**Cause.** `safety.dry_run: true` shipped as the default, and every dry-run branch
+returns `cost_paise=0` and skips the outbox. Correct behaviour for the flag —
+nothing was spent because nothing happened.
+
+**Why it was the wrong default.** The outermost boundary of this system is already
+a sandbox. With no Razorpay credentials the gateway is a simulator and the outbox
+is a terminal sink with no transport wired to it. Layering `dry_run` on top adds no
+safety; it only empties the cost ledger and the message table, which are the
+compliance and economics evidence a reviewer needs to see.
+
+**Fix.** Default to executing against the sandbox, with `--plan-only` available for
+when you want the decision trace without execution records, and the reasoning
+written into `policy.yaml` next to the flag. Real money is blocked *structurally* —
+no live adapter, live keys refused — not by a boolean an operator can flip. The
+message that used to say "dry-run" now says "executing", and the outbox table
+contains readable Hinglish messages with their DLT headers.
+
+---
+
+## 5. The compliance gates checked the wrong moment
+
+**Symptom.** After correcting the TRAI categories (see below), I queried the outbox
+to confirm the fix had taken: **64 of 203 scheduled messages were service-category
+messages queued for 01:00 IST** — inside a default-OFF time band. Every gate had
+reported compliant. The audit trail said compliant. The suppression counters showed
+`deferred_quiet_hours: 4`, so the gate was demonstrably firing on some events.
+
+**Cause.** The gates evaluate `ctx.now` — the moment the decision is made. But a
+scheduled action fires later. `prenotify_then_debit` sends its notice and schedules
+the debit 24 hours out, and the liquidity path schedules a retry days out to hit
+payday. A quiet-hours deferral computed at 15:00 correctly says "15:00 is fine" and
+says nothing whatsoever about whether 15:00-plus-24-hours is fine.
+
+Then `max(schedule(...), gate.earliest)` picks the later of the two, which is
+usually the scheduled time — so the gate's deferral was being computed correctly
+and then discarded as the smaller number.
+
+**Fix.** `enforce_send_window` re-projects the *final* scheduled time into the
+permitted window, using the same configuration the gate reads. It runs after the
+deferrals are combined, because a deferral can only move the time later and this can
+only move it later again. It handles the interaction between the messaging window
+and the tighter collections window, and it leaves transactional traffic and
+gateway-only actions untouched, since neither is time-restricted.
+
+**Why this one matters most.** Every other bug in this document announced itself.
+This one produced a clean report, a verified audit chain, correct-looking
+suppression counters, and 64 messages that would have arrived at one in the morning.
+It was found by checking the *artifact* rather than the code — asserting a property
+of the outbox table instead of trusting the function that is supposed to enforce it.
+There is now a test that runs a 200-event batch from a 02:00 IST decision time and
+asserts every non-transactional row in the outbox lands inside its window, which is
+the check that would have caught it on day one.
+
+---
+
+## 6. Two statistics in the same report contradicted each other
+
+**Symptom.** One report showed `bootstrap 95% CI on lift [-8.15%, +27.39%]` — an
+interval spanning zero — directly above `p-value 0.0003 (distinguishable from
+zero)`.
+
+**Cause.** Both were correct and they were measuring different things. The bootstrap
+CI was on **value-weighted** lift; the p-value was a two-proportion test on
+**counts**. Value-weighted lift is far noisier because the amount distribution is
+heavy-tailed, so one large recovery moves the estimate.
+
+**Why it mattered.** A reader would reasonably conclude one of the two numbers was
+wrong, and any panel would ask. Worse, whichever number I had chosen to report
+alone would have been misleading in a specific direction.
+
+**Fix.** Report both lifts with both intervals, label which weighting each uses,
+and say in the output that the per-payment effect is the tight one while the rupee
+figure is a point estimate rather than a bound. There is now a test that constructs
+the case where the two weightings disagree, so the divergence is a documented
+property rather than a surprise.
+
+---
+
+## 7. I nearly concluded the LLM endpoint was down
+
+The first connectivity check failed three times with HTTP 500 and logged
+`llm call failed after 3 attempts`. The endpoint was fine. I had called
+`client.complete("a string")` where the method takes a list of message objects, so
+the request body contained `"messages": "a string"` and the server rejected it.
+
+Small, but worth recording for two reasons. First, the retry-and-degrade path
+worked perfectly on a bug that retrying could never fix — three attempts, clean
+`None`, no exception — which is the right behaviour and also completely masked the
+cause. Second, it is a reminder that "the provider is down" is the most
+comfortable explanation available and therefore the one to distrust. A raw `curl`
+to the same endpoint returned 200 immediately and settled it.
+
+---
+
+## 8. Tests written against what I assumed the code did
+
+The first version of the gate test suite failed on eleven of nineteen tests, and
+every failure was the test being wrong, not the code: guessed config key names
+(`max_gateway_attempts` for `max_gateway_retries_per_event`), guessed reason codes
+(`blocked_terminal` for `blocked_terminal_cause`), and one real misunderstanding —
+I asserted the AFA gate would block a large mandate debit, but my fixture had not
+set `is_recurring=True`, and the gate correctly ignores non-recurring payments.
+
+I rewrote them against the implementation. Recording it because the failure mode
+here is subtle: if I had written looser assertions instead, they would all have
+passed and tested nothing. Two of the current tests exist specifically to close
+that gap — one asserting every gate returns a non-empty machine-readable reason
+code and a human-readable detail, and one asserting that every `gate_*` function
+defined in the module is actually wired into the `GATES` list, since a gate defined
+but not wired is a rule that silently does nothing.
+
+---
+
+## 9. Smaller things
+
+**Strict deprecation warnings broke test collection.** `filterwarnings =
+["error::DeprecationWarning"]` is the right setting for our own code, but
+`starlette.testclient` triggers an `anyio` deprecation on import, which turned into
+a collection error. Ignoring the warning globally would have defeated the point, so
+it is now ignored per third-party module and still an error for ours. Also
+migrated the API from the deprecated `@app.on_event("startup")` to the `lifespan`
+context manager, which was the correct API anyway.
+
+**A gap in the opt-out vocabulary, found by a test.** `"mujhe message nahi
+chahiye"` — a completely ordinary Hinglish opt-out — matched none of the patterns.
+Fixed, and I added a note in the source that this list is deliberately
+*over*-inclusive because the errors are asymmetric: stopping contact with someone
+who did not quite ask costs one recovery, while missing a real opt-out is a
+regulatory breach.
+
+**The outbox lost the internal template name.** It stored the registered DLT
+template id in the column named `template_id`, so an operator debugging a bad
+message could not see which internal template produced it without cross-checking
+config that may have changed since. Fixed with migration 2 — which had the side
+benefit of exercising the forward-only migration path on an existing database, now
+covered by a test.
+
+**An obfuscated expression I wrote by accident.** While avoiding nested quotes in an
+f-string I produced `customer[chr(99)+chr(117)+chr(115)+...]` instead of
+`customer["customer_id"]`. It worked and it was unreadable. Replaced with a named
+variable. Noting it because unreadable code that passes tests is still a defect.
+
+---
+
+## What is unverified
+
+Stating this rather than letting a reviewer discover it.
+
+- **The Dockerfile and compose file have not been built.** Docker is not installed
+  in the environment I built this in. The Python entry points they invoke are all
+  exercised by the test suite and by `make demo`, but the image itself is
+  unverified. If it fails, it will fail on something mundane.
+- **The `RazorpayTestGateway` HTTP path has never run against Razorpay.** No
+  test-mode credentials were available, so that adapter is written against the
+  documented API and exercised only by the live-key refusal test. The default path
+  — the deterministic simulator — is what every run and every test uses.
+- **The compliance constants are sourced to varying degrees.**
+  `docs/COMPLIANCE.md` marks each one, and the unverified ones are marked
+  unverified rather than presented as settled.
+- **The model is probably wrong about one thing, live.** It classified
+  `upi_autopay_rc_u69` — a debit attempted outside the mandate's permitted window —
+  as `mandate_invalid` at confidence 0.60, exactly at the floor. I think that is
+  wrong; it is a scheduling problem, not an invalid mandate. The system's response
+  was to file it as a proposal for human review rather than act on it, which is the
+  behaviour I want, and I have left it in the queue rather than quietly correcting
+  it because it is the best available evidence that the human-approval step is not
+  ceremonial.

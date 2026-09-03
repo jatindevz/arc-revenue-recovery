@@ -1,0 +1,59 @@
+# One command to a running console:
+#
+#   ARC_ADMIN_TOKEN=$(openssl rand -hex 16) docker compose up --build
+#
+# Then open http://127.0.0.1:8080 and paste that token.
+#
+# The scorer is trained on first start by the `train` service, into a named
+# volume, so the API container comes up with a fitted model rather than silently
+# falling back to configured priors.
+
+services:
+  train:
+    build: .
+    command: ["python", "-m", "arc.cli", "train", "--events", "6000"]
+    environment:
+      ARC_DB_PATH: /app/data/runs/arc.db
+    volumes:
+      - arc-models:/app/models
+      - arc-data:/app/data
+    restart: "no"
+
+  arc:
+    build: .
+    depends_on:
+      train:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # Required. The service refuses to start without it, because the admin API
+      # can trigger money movement.
+      ARC_ADMIN_TOKEN: ${ARC_ADMIN_TOKEN:?set ARC_ADMIN_TOKEN, e.g. $(openssl rand -hex 16)}
+      # Required for the webhook endpoint. Without it every webhook is rejected
+      # rather than accepted unauthenticated.
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      # Optional. Absent means the deterministic simulator and rules-only
+      # diagnosis; the pipeline and the whole test suite still work.
+      LLM_PROVIDER: ${LLM_PROVIDER:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      # Test-mode Razorpay keys only. An rzp_live_ key aborts startup.
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      ARC_DB_PATH: /app/data/runs/arc.db
+    volumes:
+      - arc-models:/app/models
+      - arc-data:/app/data
+    # Defence in depth: nothing in the app writes outside the mounted volumes.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  arc-models:
+  arc-data:

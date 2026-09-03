@@ -1,0 +1,26 @@
+# Secrets — never commit
+.env
+.env.local
+*key*.csv
+*secret*
+credentials*
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+
+# Generated run artifacts (reproducible via `make demo`)
+data/runs/
+reports/*.html
+reports/*.json
+!reports/.gitkeep
+
+# The fitted model is a pickle, and loading a pickle from a repo you did not build
+# is a code-execution vector. `make demo` fits it in about fifteen seconds, so
+# shipping it would trade a real security property for a trivial convenience.
+# recoverability.metrics.json is committed, because the calibration table the docs
+# cite should be checkable without running anything.
+models/*.pkl

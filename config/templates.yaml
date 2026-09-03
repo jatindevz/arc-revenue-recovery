@@ -1,0 +1,94 @@
+# Message templates for recovery nudges.
+#
+# Three things are pinned here and cannot be overridden by calling code:
+#
+#   category   TRAI TCCCPR content class. Drives the quiet-hour gate. Fixed per
+#              template so a promotional win-back cannot be relabelled
+#              "transactional" to escape the 09:00-21:00 window.
+#   dlt_header Registered sender header. Under TCCCPR every commercial message
+#              must go out on a registered header with a registered template;
+#              an unregistered send is blocked before it reaches the transport.
+#   variables  Exact allowed substitutions. Anything else in the body is a
+#              rendering error, not a best-effort blank.
+#
+# The LLM may localise `body_hi_en` (Hinglish) copy for a template, but it can
+# never invent a new template, change the category, or add a variable. Generated
+# copy is validated against `variables` and length limits before it is allowed
+# out. See src/arc/execute/outbox.py.
+
+version: "2026.09.03-1"
+
+defaults:
+  sms_max_chars: 320
+  whatsapp_max_chars: 900
+  brand: "{{merchant_name}}"
+
+templates:
+
+  # --- transactional: a factual notice about a payment the customer initiated.
+  #     Genuinely not time-restricted, because the customer is waiting on it.
+  payment_failed_retry_link:
+    channel: sms
+    category: transactional
+    dlt_header: "ARCPAY"
+    dlt_template_id: "1207160000000000001"
+    variables: [merchant_name, amount, link]
+    body_en: "{{merchant_name}}: your payment of Rs {{amount}} did not go through. Complete it here: {{link}}"
+    body_hi_en: "{{merchant_name}}: aapka Rs {{amount}} ka payment complete nahi hua. Yahan poora karein: {{link}}"
+    applies_to_classes: [gateway_technical, issuer_declined_soft, auth_not_completed, customer_abandoned]
+
+  # --- service: arises from an existing customer relationship or mandate.
+  mandate_debit_failed_notice:
+    channel: sms
+    category: service
+    dlt_header: "ARCPAY"
+    dlt_template_id: "1207160000000000002"
+    variables: [merchant_name, amount, retry_date]
+    body_en: "{{merchant_name}}: auto-debit of Rs {{amount}} failed. We will retry on {{retry_date}}. Please keep balance ready."
+    body_hi_en: "{{merchant_name}}: Rs {{amount}} ka auto-debit fail hua. Hum {{retry_date}} ko phir try karenge. Balance rakhein."
+    applies_to_classes: [insufficient_funds, limit_exceeded]
+
+  update_instrument:
+    channel: sms
+    category: service
+    dlt_header: "ARCPAY"
+    dlt_template_id: "1207160000000000003"
+    variables: [merchant_name, last4, link]
+    body_en: "{{merchant_name}}: your card ending {{last4}} can no longer be charged. Update it here: {{link}}"
+    body_hi_en: "{{merchant_name}}: aapka {{last4}} wala card ab charge nahi ho paa raha. Yahan update karein: {{link}}"
+    applies_to_classes: [instrument_expired, instrument_blocked, instrument_invalid, mandate_invalid, recurring_not_supported]
+
+  # --- AFA path: above the RBI threshold no silent retry is lawful, so the only
+  #     available action is to route the customer through authentication.
+  afa_reauth_required:
+    channel: whatsapp
+    category: service
+    dlt_header: "ARCPAY"
+    dlt_template_id: "1207160000000000004"
+    variables: [merchant_name, amount, link]
+    body_en: "{{merchant_name}}: Rs {{amount}} needs your approval as it is above the RBI auto-debit limit. Authorise here: {{link}}"
+    body_hi_en: "{{merchant_name}}: Rs {{amount}} RBI auto-debit limit se zyada hai, isliye aapki approval chahiye. Yahan authorise karein: {{link}}"
+    applies_to_classes: [insufficient_funds, issuer_declined_soft, mandate_invalid, auth_not_completed, unknown]
+
+  offer_alt_method:
+    channel: whatsapp
+    category: service
+    dlt_header: "ARCPAY"
+    dlt_template_id: "1207160000000000005"
+    variables: [merchant_name, amount, link]
+    body_en: "{{merchant_name}}: card payment of Rs {{amount}} failed. Pay by UPI instead: {{link}}"
+    body_hi_en: "{{merchant_name}}: Rs {{amount}} ka card payment fail hua. UPI se pay karein: {{link}}"
+    applies_to_classes: [issuer_declined_hard, instrument_blocked, recurring_not_supported, risk_blocked]
+
+  # --- promotional: an incentive, not a notice. Time-restricted, and requires
+  #     explicit promo consent. Present to prove the gate actually bites.
+  winback_discount:
+    channel: sms
+    category: promotional
+    dlt_header: "ARCPRM"
+    dlt_template_id: "1207160000000000006"
+    variables: [merchant_name, amount, discount, link]
+    body_en: "{{merchant_name}}: complete your Rs {{amount}} order and get {{discount}}% off: {{link}}"
+    body_hi_en: "{{merchant_name}}: apna Rs {{amount}} ka order poora karein aur {{discount}}% off payein: {{link}}"
+    applies_to_classes: [customer_abandoned]
+    requires_promo_consent: true

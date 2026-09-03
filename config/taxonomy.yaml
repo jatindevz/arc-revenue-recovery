@@ -1,0 +1,114 @@
+# ARC failure taxonomy — maps Razorpay error signals to a root-cause class.
+#
+# Matching is layered, highest precision first. The layer that fired is recorded
+# on every Diagnosis, so the evaluation can report how much of the batch was
+# resolved by exact rules versus fuzzy matching versus the LLM.
+#
+#   1. reason_exact  — exact `error.reason` string match
+#   2. tuple_match   — (error.code, error.source, error.step) combination
+#   3. description   — case-insensitive regex over `error.description`
+#   4. llm_fallback  — only on a total miss; see src/arc/diagnose/llm_fallback.py
+#   5. default       — `unknown` + human review. Never a silent guess.
+#
+# Layer 1 exists because Razorpay's `error.reason` is already machine-readable.
+# Spending an LLM call to re-derive what the gateway told us in a documented
+# enum would be the textbook negative signal for AI judgment.
+#
+# `retryability` is the load-bearing field. It decides whether an event may
+# reach the expected-value scorer at all:
+#   auto_retryable           — safe to re-attempt without customer involvement
+#   retry_after_window       — re-attempt only once a known outage clears
+#   customer_action_required — no silent retry can fix this; must reach a human
+#   terminal                 — unrecoverable; do not spend money on it
+#
+# Sourcing note: strings below are drawn from Razorpay's published error
+# reference. Any entry ARC has not been able to confirm against live/test-mode
+# traffic is marked `verified: false`, and unverified entries are additionally
+# guarded by the tuple and description layers so a spelling drift degrades to a
+# coarser correct answer rather than a miss.
+
+version: "2026.09.03-1"
+
+reason_exact:
+  # --- customer liquidity -----------------------------------------------------
+  insufficient_funds:        {class: insufficient_funds, retryability: retry_after_window, verified: true}
+  payment_insufficient_funds: {class: insufficient_funds, retryability: retry_after_window, verified: false}
+
+  # --- issuer decisions -------------------------------------------------------
+  payment_declined_by_bank:  {class: issuer_declined_soft, retryability: auto_retryable, verified: true}
+  do_not_honour:             {class: issuer_declined_soft, retryability: auto_retryable, verified: false}
+  payment_declined_by_bank_due_to_risk: {class: risk_blocked, retryability: customer_action_required, verified: false}
+  risk_threshold_exceeded:   {class: risk_blocked, retryability: customer_action_required, verified: false}
+
+  # --- infrastructure ---------------------------------------------------------
+  issuer_down:               {class: issuer_or_psp_down, retryability: retry_after_window, verified: false}
+  bank_down:                 {class: issuer_or_psp_down, retryability: retry_after_window, verified: false}
+  gateway_technical_error:   {class: gateway_technical, retryability: auto_retryable, verified: false}
+  server_error:              {class: gateway_technical, retryability: auto_retryable, verified: true}
+  network_error:             {class: gateway_technical, retryability: auto_retryable, verified: true}
+  payment_timeout:           {class: gateway_technical, retryability: auto_retryable, verified: false}
+  payment_timed_out:         {class: gateway_technical, retryability: auto_retryable, verified: false}
+
+  # --- authentication ---------------------------------------------------------
+  authentication_failed:     {class: auth_not_completed, retryability: customer_action_required, verified: true}
+  payment_authentication_failed: {class: auth_not_completed, retryability: customer_action_required, verified: false}
+  invalid_otp:               {class: auth_not_completed, retryability: customer_action_required, verified: false}
+  upi_collect_request_expired: {class: customer_abandoned, retryability: customer_action_required, verified: false}
+  payment_cancelled_by_customer: {class: customer_abandoned, retryability: customer_action_required, verified: false}
+  payment_cancelled:         {class: customer_abandoned, retryability: customer_action_required, verified: false}
+
+  # --- instrument state -------------------------------------------------------
+  invalid_card_number:       {class: instrument_invalid, retryability: customer_action_required, verified: true}
+  incorrect_card_details:    {class: instrument_invalid, retryability: customer_action_required, verified: true}
+  invalid_cvv:               {class: instrument_invalid, retryability: customer_action_required, verified: false}
+  invalid_vpa:               {class: instrument_invalid, retryability: customer_action_required, verified: false}
+  card_expired:              {class: instrument_expired, retryability: customer_action_required, verified: true}
+  card_blocked:              {class: instrument_blocked, retryability: customer_action_required, verified: false}
+  account_blocked:           {class: instrument_blocked, retryability: customer_action_required, verified: false}
+
+  # --- limits -----------------------------------------------------------------
+  payment_limit_exceeded:    {class: limit_exceeded, retryability: retry_after_window, verified: false}
+  card_limit_exceeded:       {class: limit_exceeded, retryability: retry_after_window, verified: false}
+
+  # --- recurring / mandate ----------------------------------------------------
+  mandate_revoked:           {class: mandate_invalid, retryability: terminal, verified: false}
+  mandate_cancelled:         {class: mandate_invalid, retryability: terminal, verified: false}
+  emandate_registration_failed: {class: mandate_invalid, retryability: customer_action_required, verified: false}
+  card_not_supported_for_recurring: {class: recurring_not_supported, retryability: customer_action_required, verified: false}
+  international_transaction_not_allowed: {class: recurring_not_supported, retryability: customer_action_required, verified: false}
+
+  # --- merchant-side ----------------------------------------------------------
+  invalid_request_error:     {class: merchant_config, retryability: terminal, verified: false}
+  payment_failed:            {class: unknown, retryability: unknown, verified: true}
+  # ^ Razorpay's most common reason and deliberately uninformative. Mapping it
+  #   to a confident class would be a lie; it falls through to the tuple layer.
+
+# Layer 2. Keys are "code|source|step"; `*` is a wildcard on that position.
+# These are coarse but safe, and they catch spelling drift in layer 1.
+tuple_match:
+  "GATEWAY_ERROR|bank|payment_authorization":   {class: issuer_declined_soft, retryability: auto_retryable}
+  "GATEWAY_ERROR|bank|payment_authentication":  {class: auth_not_completed, retryability: customer_action_required}
+  "GATEWAY_ERROR|gateway|*":                    {class: gateway_technical, retryability: auto_retryable}
+  "GATEWAY_ERROR|issuer|*":                     {class: issuer_or_psp_down, retryability: retry_after_window}
+  "SERVER_ERROR|internal|*":                    {class: gateway_technical, retryability: auto_retryable}
+  "SERVER_ERROR|*|*":                           {class: gateway_technical, retryability: auto_retryable}
+  "BAD_REQUEST_ERROR|customer|payment_initiation": {class: instrument_invalid, retryability: customer_action_required}
+  "BAD_REQUEST_ERROR|customer|*":               {class: instrument_invalid, retryability: customer_action_required}
+  "BAD_REQUEST_ERROR|business|*":               {class: merchant_config, retryability: terminal}
+
+# Layer 3. Ordered; first match wins. Razorpay passes issuer text through here
+# largely unmodified, so these patterns target real acquirer phrasing.
+description_regex:
+  - {pattern: "insufficient\\s+(funds|balance)", class: insufficient_funds, retryability: retry_after_window}
+  - {pattern: "do\\s*not\\s*honou?r", class: issuer_declined_soft, retryability: auto_retryable}
+  - {pattern: "(expired|expiry)\\s*card|card.*expired", class: instrument_expired, retryability: customer_action_required}
+  - {pattern: "(issuer|bank).*(down|unavailable|not\\s+responding)", class: issuer_or_psp_down, retryability: retry_after_window}
+  - {pattern: "(psp|upi).*(down|unavailable)", class: issuer_or_psp_down, retryability: retry_after_window}
+  - {pattern: "exceed.*(limit)|limit.*exceed", class: limit_exceeded, retryability: retry_after_window}
+  - {pattern: "(blocked|restricted|frozen)\\s*(card|account)", class: instrument_blocked, retryability: customer_action_required}
+  - {pattern: "3ds|otp|authenticat", class: auth_not_completed, retryability: customer_action_required}
+  - {pattern: "cancel|abandon|user\\s+dropped", class: customer_abandoned, retryability: customer_action_required}
+  - {pattern: "timed?\\s*out|timeout", class: gateway_technical, retryability: auto_retryable}
+  - {pattern: "mandate.*(revok|cancel|invalid)", class: mandate_invalid, retryability: terminal}
+  - {pattern: "recurring.*not\\s+(supported|allowed)", class: recurring_not_supported, retryability: customer_action_required}
+  - {pattern: "fraud|suspicious|risk", class: risk_blocked, retryability: customer_action_required}

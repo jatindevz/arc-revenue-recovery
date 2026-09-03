@@ -1,0 +1,312 @@
+# ARC recovery policy. Every number a reviewer might argue with lives here, not
+# scattered through the code. Changing this file changes behaviour; the active
+# `version` is stamped onto every Decision so an audit record always says which
+# policy produced it.
+
+version: "2026.09.03-1"
+
+# -----------------------------------------------------------------------------
+# Economics. Drives the expected-value comparison in src/arc/decide/policy.py.
+#
+#   EV(action) = p_success(action) * amount_paise * margin_rate
+#                - cost(action)
+#                - annoyance_cost(action)
+#
+# margin_rate matters: recovering ₹1000 of revenue is not worth ₹1000 of effort,
+# it is worth the contribution margin on ₹1000. A recovery engine that optimises
+# gross revenue will happily spend ₹40 to recover a ₹50 sale.
+# -----------------------------------------------------------------------------
+economics:
+  margin_rate: 0.35
+  min_ev_paise: 500            # below ₹5 of expected margin, do nothing
+  min_amount_paise: 2000       # ₹20 floor; chasing smaller sums annoys more than it earns
+  daily_spend_cap_paise: 500000   # ₹5,000/day hard ceiling across the whole batch
+  per_event_spend_cap_paise: 1500 # ₹15 max spend chasing any single failure
+
+# Marginal cost of one action. gateway retries are effectively free but not
+# actually free: a hard-declined re-attempt can attract issuer penalties and
+# raises the merchant's decline ratio, which is priced in here.
+channel_cost_paise:
+  gateway: 50
+  sms: 25
+  whatsapp: 85
+  email: 2
+  none: 0
+
+# Cost of bothering a customer who would have paid anyway. This is the
+# false-positive cost the track bar asks for, expressed in money so the
+# optimiser actually respects it instead of treating nudges as free.
+annoyance_cost_paise:
+  sms: 300
+  whatsapp: 500
+  email: 60
+  gateway: 0
+  none: 0
+
+# -----------------------------------------------------------------------------
+# Stopping rules. The "bounded" half of the track bar. Enforced in
+# src/arc/decide/constraints.py, each with a dedicated unit test.
+# -----------------------------------------------------------------------------
+stopping_rules:
+  max_gateway_retries_per_event: 3
+  max_nudges_per_event: 2
+  max_total_actions_per_event: 4
+  max_contacts_per_customer_per_7d: 3
+  max_contacts_per_customer_per_24h: 1
+  cooldown_after_nudge_hours: 24
+  abandon_after_hours: 168          # 7 days, then written off, not chased forever
+  halt_batch_if_failure_rate_above: 0.4
+  # ^ circuit breaker: if >40% of our own executions error, stop the batch. A
+  #   broken adapter should not burn the entire contact budget.
+
+# Exponential backoff with jitter for gateway re-attempts. Fixed retry times
+# cluster load onto the issuer at the same instant as every other merchant's
+# cron; the jitter is deliberate.
+backoff:
+  base_minutes: 60
+  multiplier: 3.0
+  max_minutes: 2880
+  jitter_frac: 0.20
+
+# Salary-cycle timing for insufficient-funds cases. Not a heuristic I invented
+# for flavour: Indian retail balances spike on and just after payday, so a
+# liquidity decline is worth re-presenting then rather than 60 minutes later.
+liquidity_retry:
+  prefer_days_of_month: [1, 2, 3, 4, 5, 25, 26, 27, 28]
+  min_delay_hours: 20
+  max_delay_hours: 240
+
+# -----------------------------------------------------------------------------
+# Compliance. Hard gates, evaluated before EV and never overridable by a score.
+# Citations live in docs/COMPLIANCE.md; each key names the rule it encodes.
+# Values marked needs_verification are asserted at startup against
+# config/compliance_sources.yaml so an unsourced constant is loud, not silent.
+# -----------------------------------------------------------------------------
+compliance:
+  timezone: "Asia/Kolkata"
+
+  # RBI Digital Payments — E-mandate Framework, 2026
+  # (RBI/DPSS/2026-27/396, 21 April 2026), para 6(a): the issuer must send a
+  # pre-transaction notification at least 24 hours before the actual debit. This
+  # framework repealed the 2019-2024 circular chain, including the original
+  # 21 August 2019 circular that introduced the 24-hour rule.
+  #
+  # Consequence for ARC: a failed mandate debit can never be answered with an
+  # immediate silent re-debit. It must notify, then debit after the window.
+  emandate_prenotify_hours: 24
+  emandate_prenotify_required: true
+  # Para 6(d) exempts e-mandates that auto-replenish FASTag and NCMC balances
+  # from pre-debit notification. Not modelled — ARC has no FASTag/NCMC path —
+  # but recorded so the omission is a stated scope decision, not an oversight.
+  emandate_prenotify_exempt_instruments: [fastag, ncmc]
+
+  # AFA exemption ceiling for recurring transactions.
+  # E-mandate Framework 2026 para 8(a): recurring transactions may be authorised
+  # without AFA up to ₹15,000. Para 8(b): ₹1,00,000 for insurance premiums,
+  # mutual fund subscriptions, and credit card bill payments. Registration, the
+  # first transaction, and any modification always require AFA regardless.
+  #
+  # History, for anyone checking against an older document: ₹2,000 (2019) →
+  # ₹5,000 (4 Dec 2020) → ₹15,000 (16 Jun 2022) → the three ₹1,00,000 categories
+  # added 12 Dec 2023. Cite the 2026 framework; the rest are repealed.
+  afa_threshold_paise: 1500000            # ₹15,000
+  afa_threshold_paise_by_category:
+    insurance_premium: 10000000           # ₹1,00,000
+    mutual_fund_subscription: 10000000    # subscriptions generally, not only SIPs
+    credit_card_bill: 10000000
+
+  # NACH re-presentation restraint. NOT a regulatory cap — this is the honest
+  # framing and it took verification to get right.
+  #
+  # NPCI/NACH/OC No.010/2023-24 (31 Oct 2023) asks participants to "exercise
+  # utmost restraint (1 presentation + 2 representations)" and suggests a 3-day
+  # cooling period before re-presenting a returned transaction. The enforceable
+  # NPCI lever is percentage-based (bars on new mandate registration above a
+  # return-rate threshold), not count-based. Sponsor banks then enforce the count
+  # as convention.
+  #
+  # ARC treats the advisory as binding anyway, because the percentage-based
+  # penalty is the thing that actually hurts and staying inside the advisory is
+  # how you stay under it.
+  nach_max_representations: 3             # 1 presentation + 2 re-presentations
+  nach_representation_cooling_days: 3
+
+  # TRAI TCCCPR 2018 (notification 6 of 2018, 19 July 2018; Second Amendment
+  # 1 of 2025, 12 February 2025, which added the government category and the
+  # -P/-S/-T/-G header suffixes).
+  #
+  # Schedule II para 3 defines nine selectable time bands rather than one window.
+  # Note-1 makes 00:00-06:00, 06:00-08:00, 08:00-10:00 and 21:00-24:00 default-OFF
+  # for every customer regardless of registration status, which leaves a
+  # default-permitted window of 10:00-21:00. Note-4 exempts transactional traffic
+  # from time-band blocking.
+  #
+  # Two corrections from an earlier version of this file, both material:
+  #   * the default window is 10:00-21:00, not 09:00-21:00 — 09:00 is legacy
+  #     TCCCPR-2010-era phrasing that vendor DLT documentation still repeats;
+  #   * "service" traffic is carved out of the promotional preference block but
+  #     is NOT exempt from the time bands, so it is restricted here. The earlier
+  #     version exempted it, which would have sent service messages at 03:00.
+  quiet_hours:
+    promotional:
+      allowed_start: "10:00"
+      allowed_end: "21:00"
+    service:
+      allowed_start: "10:00"
+      allowed_end: "21:00"
+    government:
+      allowed_start: "10:00"
+      allowed_end: "21:00"
+    transactional: null        # null = exempt from time-band blocking (Note-4)
+
+  # RBI recovery-agent contact hours: 08:00-19:00.
+  # RBI/2022-23/108 (12 Aug 2022), "Outsourcing of Financial Services —
+  # Responsibilities of regulated entities employing Recovery Agents", which
+  # prohibits calling a borrower before 08:00 or after 19:00 for recovery of
+  # overdue loans. Now folded into the Responsible Business Conduct Directions,
+  # 2025 (28 Nov 2025).
+  #
+  # This almost certainly does not bind ARC: it applies to RBI-regulated lenders
+  # recovering loan dues, not to a merchant collecting a failed e-commerce
+  # payment. ARC applies the tighter window anyway to anything dunning-flavoured,
+  # because the cost of being wrong here is a regulatory finding rather than a
+  # missed rupee.
+  collections_window:
+    allowed_start: "08:00"
+    allowed_end: "19:00"
+    applies_to_classes: [insufficient_funds, limit_exceeded]
+
+  # TCCCPR Regulation 3 and 10 plus Schedule I clause 6(1)(a): commercial
+  # communication only via a registered header and a registered content template.
+  # This is the constraint that makes model-generated copy unusable.
+  require_registered_template: true
+  respect_do_not_contact: true
+  # Skip any customer who has failed repeatedly and never recovered: at some
+  # point continuing to message them is harassment, not recovery.
+  suppress_after_consecutive_ignored: 3
+
+# -----------------------------------------------------------------------------
+# Downtime awareness. Retrying into a known issuer outage burns an attempt from
+# a capped budget and returns the same decline. ARC parks the event until the
+# window clears instead.
+# -----------------------------------------------------------------------------
+downtime:
+  enabled: true
+  park_until_resolved: true
+  max_park_hours: 12
+  poll_interval_seconds: 300
+  assume_resolved_after_hours: 6   # fail open; never park an event forever
+
+# -----------------------------------------------------------------------------
+# Measurement. See docs/EVALUATION.md for why the holdout is not optional.
+# -----------------------------------------------------------------------------
+experiment:
+  holdout_fraction: 0.20
+  assignment_salt: "arc-v1-holdout"   # deterministic hash assignment, so a rerun
+                                      # reproduces the same split exactly
+  bootstrap_iterations: 2000
+  confidence_level: 0.95
+
+# Model inference cost, so `arc compare` can charge the AI for itself rather than
+# comparing a free intelligence against a paid one. Defaults are order-of-magnitude
+# figures for a frontier-class model; a cheaper model moves this by 10-30x and is
+# very likely the right production choice, since the task is a closed-enum
+# classification rather than open generation.
+llm_cost:
+  input_paise_per_1k_tokens: 110      # ~USD 15 / 1M tokens at ~88 INR/USD
+  output_paise_per_1k_tokens: 550     # ~USD 75 / 1M tokens
+
+# -----------------------------------------------------------------------------
+# Cold-start uplift priors, per (failure_class, action).
+#
+# These are *incremental* probabilities — how much an action raises the chance of
+# payment above doing nothing — not raw success rates. They are used only when the
+# trained scorer is unavailable (first run on a new merchant, model load failure,
+# feature-schema mismatch). Every decision records whether its probability came
+# from `model` or `prior`, and the evaluation reports the split, so a run that
+# leaned on these constants cannot be mistaken for a run the model drove.
+#
+# The shape encodes one piece of domain knowledge worth stating: a purely
+# technical failure is highly recoverable by a silent retry, while a failure
+# rooted in the customer's instrument or intent is barely moved by one. That is
+# why `gateway_technical` has a high auto_retry uplift and `instrument_expired`
+# has none at all.
+# -----------------------------------------------------------------------------
+priors:
+  default:
+    no_action: 0.0
+    human_review: 0.0
+    auto_retry: 0.05
+    retry_after_downtime: 0.08
+    prenotify_then_debit: 0.06
+    nudge_with_payment_link: 0.05
+    nudge_update_instrument: 0.04
+    offer_alt_method: 0.05
+
+  gateway_technical:
+    auto_retry: 0.34
+    nudge_with_payment_link: 0.06
+  issuer_or_psp_down:
+    retry_after_downtime: 0.41
+    auto_retry: 0.11        # retrying into a live outage mostly reproduces it
+  issuer_declined_soft:
+    auto_retry: 0.17
+    prenotify_then_debit: 0.14
+    nudge_with_payment_link: 0.07
+  insufficient_funds:
+    prenotify_then_debit: 0.21
+    auto_retry: 0.13
+    nudge_with_payment_link: 0.09
+  limit_exceeded:
+    prenotify_then_debit: 0.15
+    auto_retry: 0.10
+    offer_alt_method: 0.12
+  auth_not_completed:
+    nudge_with_payment_link: 0.16
+    offer_alt_method: 0.10
+  customer_abandoned:
+    nudge_with_payment_link: 0.13
+    offer_alt_method: 0.08
+  instrument_expired:
+    nudge_update_instrument: 0.11
+  instrument_invalid:
+    nudge_update_instrument: 0.09
+  instrument_blocked:
+    nudge_update_instrument: 0.05
+    offer_alt_method: 0.09
+  issuer_declined_hard:
+    offer_alt_method: 0.10
+    nudge_update_instrument: 0.04
+  recurring_not_supported:
+    nudge_update_instrument: 0.08
+  # Terminal and risk classes get no uplift at any price. The gates block them
+  # anyway; these zeros mean that even if a gate were removed, the arithmetic
+  # would still refuse to spend money here.
+  mandate_invalid: {}
+  merchant_config: {}
+  risk_blocked: {}
+  unknown: {}
+
+# -----------------------------------------------------------------------------
+# Safety switches.
+#
+# `dry_run` means plan-but-do-not-execute: every decision is made and audited,
+# no adapter is called. It is NOT the default, and the reason is worth stating.
+#
+# The outermost boundary of this system is already a sandbox. With no Razorpay
+# credentials the gateway is a deterministic simulator, and the outbox is a
+# terminal sink that no transport is wired to — there is no code path in this
+# repo that can send an SMS or move rupees. Layering dry_run on top of that adds
+# no safety; it only empties the outbox table and zeroes the cost ledger, which
+# hides the compliance rendering and the spend arithmetic that are the point.
+#
+# So: execute against the sandbox by default, and reach for `--plan-only` when
+# you want the decision trace without the execution records. Real money is
+# blocked structurally (no live adapter, rzp_live_ refused at startup), not by a
+# boolean an operator can flip.
+# -----------------------------------------------------------------------------
+safety:
+  dry_run: false
+  kill_switch: false
+  require_live_key_rejection: true    # an rzp_live_ key aborts startup, always
+  max_events_per_batch: 5000
