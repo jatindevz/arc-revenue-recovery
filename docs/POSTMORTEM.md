@@ -297,6 +297,13 @@ config that may have changed since. Fixed with migration 2 — which had the sid
 benefit of exercising the forward-only migration path on an existing database, now
 covered by a test.
 
+**I nearly reported a fixed bug as still broken.** Verifying the template fix
+through the admin API, the trace still showed the wrong message. Two `serve`
+processes were running and the older one — started before the fix — still held the
+port, so I was reading pre-fix code. The database, queried directly, was correct.
+The lesson is the same one as §5 and §6 in a different costume: check the artifact,
+and know which process produced it.
+
 **An obfuscated expression I wrote by accident.** While avoiding nested quotes in an
 f-string I produced `customer[chr(99)+chr(117)+chr(115)+...]` instead of
 `customer["customer_id"]`. It worked and it was unreadable. Replaced with a named
