@@ -174,6 +174,28 @@ class RazorpayTestGateway:
     name = "razorpay_test"
     API_BASE = "https://api.razorpay.com/v1"
 
+    # Razorpay throttles; a burst of recovery attempts in one batch will hit it.
+    # Backoff is bounded and jittered rather than fixed: a fixed sleep makes every
+    # parked call wake at the same instant and re-collide.
+    RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+    MAX_ATTEMPTS = 5
+
+    # These numbers were measured, not guessed. Six sequential payment-link
+    # creations at 1.5s spacing against test mode returned 200 five times — the
+    # fifth taking 5.8s, the usual sign of an approaching limit — then 429 with
+    # `retry-after: 3`. Razorpay sends no X-RateLimit-* headers, so there is no
+    # budget to read proactively and no published per-endpoint figure to code to.
+    #
+    # So the interval adapts rather than being tuned. A 429 on call N is
+    # information about calls N+1 onward, and the first version of this discarded
+    # it: every later call in the batch charged into the same wall, which is why
+    # raising the retry count alone never fixed anything. On a rejection the
+    # interval doubles; on success it decays back toward the floor. The client
+    # discovers the limit instead of asserting one, and keeps working if Razorpay
+    # changes it.
+    MIN_INTERVAL_SECONDS = 1.0
+    MAX_INTERVAL_SECONDS = 8.0
+
     def __init__(self, key_id: str, key_secret: str, *, timeout: float = 20.0) -> None:
         from arc.config import check_razorpay_key
 
@@ -182,34 +204,109 @@ class RazorpayTestGateway:
         self.key_secret = key_secret
         self.timeout = timeout
         self.calls = 0
+        self.throttled = 0
+        self._interval = self.MIN_INTERVAL_SECONDS
+        # None rather than 0.0. A zero sentinel is indistinguishable from a clock
+        # that legitimately reads zero, which is not hypothetical — it is what a
+        # frozen or offset monotonic clock does, and it would silently disable
+        # pacing entirely.
+        self._last_call_at: float | None = None
+
+    def _pace(self) -> None:
+        import time
+
+        if self._last_call_at is not None:
+            elapsed = time.monotonic() - self._last_call_at
+            if elapsed < self._interval:
+                time.sleep(self._interval - elapsed)
+        self._last_call_at = time.monotonic()
+
+    def _widen(self) -> None:
+        self.throttled += 1
+        self._interval = min(self._interval * 2, self.MAX_INTERVAL_SECONDS)
+
+    def _narrow(self) -> None:
+        self._interval = max(self._interval * 0.9, self.MIN_INTERVAL_SECONDS)
 
     def _post(self, path: str, body: dict[str, Any], idempotency_key: str) -> GatewayResult:
         import httpx
 
-        self.calls += 1
-        try:
-            response = httpx.post(
-                f"{self.API_BASE}{path}",
-                json=body,
-                auth=(self.key_id, self.key_secret),
-                timeout=self.timeout,
-                headers={"X-Idempotency-Key": idempotency_key},
-            )
-        except Exception as exc:
-            # Network failure is not a payment decline. Reported as an error so
-            # the executor does not record a false "customer did not pay".
-            return GatewayResult(False, error_code="NETWORK", detail=str(exc)[:200])
+        last: GatewayResult | None = None
+        for attempt in range(1, self.MAX_ATTEMPTS + 1):
+            self.calls += 1
+            self._pace()
+            try:
+                response = httpx.post(
+                    f"{self.API_BASE}{path}",
+                    json=body,
+                    auth=(self.key_id, self.key_secret),
+                    timeout=self.timeout,
+                    headers={"X-Idempotency-Key": idempotency_key},
+                )
+            except Exception as exc:
+                # Network failure is not a payment decline. Reported as an error so
+                # the executor does not record a false "customer did not pay".
+                last = GatewayResult(False, error_code="NETWORK", detail=str(exc)[:200])
+                if attempt < self.MAX_ATTEMPTS:
+                    self._sleep(attempt)
+                    continue
+                return last
 
+            if response.status_code in self.RETRY_STATUSES:
+                self._widen()
+                if attempt < self.MAX_ATTEMPTS:
+                    logger.warning(
+                        "razorpay %s on %s, attempt %d/%d; interval now %.1fs",
+                        response.status_code, path, attempt, self.MAX_ATTEMPTS, self._interval,
+                    )
+                    self._sleep(attempt, retry_after=response.headers.get("Retry-After"))
+                    continue
+                logger.warning(
+                    "razorpay %s on %s after %d attempts; giving up on this action",
+                    response.status_code, path, self.MAX_ATTEMPTS,
+                )
+                return self._interpret(response)
+
+            self._narrow()
+            return self._interpret(response)
+
+        return last or GatewayResult(False, error_code="UNKNOWN", detail="no response")
+
+    def _sleep(self, attempt: int, *, retry_after: str | None = None) -> None:
+        import time
+
+        if retry_after:
+            try:
+                time.sleep(min(float(retry_after), 30.0))
+                return
+            except ValueError:
+                pass
+        time.sleep(min(2.0 ** (attempt - 1), 8.0) * (0.5 + random.random()))
+
+    def _interpret(self, response: Any) -> GatewayResult:
         if response.status_code >= 400:
             try:
                 error = (response.json() or {}).get("error") or {}
             except Exception:
                 error = {}
+            description = str(error.get("description") or response.text)
+            # A reference_id collision means a link for this exact recovery attempt
+            # already exists. That is the idempotency guarantee working, not a
+            # failed recovery, and recording it as a failure would tell an operator
+            # the customer was never contacted when in fact they were. Razorpay
+            # enforces uniqueness on reference_id independently of the
+            # X-Idempotency-Key header, so this is reachable in normal operation.
+            if "already exists" in description.lower():
+                return GatewayResult(
+                    True,
+                    provider_ref="razorpay:duplicate_reference",
+                    detail="a payment link for this attempt already exists; treated as already sent",
+                )
             return GatewayResult(
                 False,
                 error_code=str(error.get("code") or response.status_code),
                 error_reason=str(error.get("reason") or "unknown"),
-                detail=str(error.get("description") or response.text)[:300],
+                detail=description[:300],
             )
         data = response.json() or {}
         return GatewayResult(True, provider_ref=str(data.get("short_url") or data.get("id") or ""))
@@ -234,9 +331,15 @@ class RazorpayTestGateway:
     def retry_payment(
         self, *, payment_id: str | None, amount_paise: int, idempotency_key: str, context: dict[str, Any]
     ) -> GatewayResult:
+        # Keyed on the idempotency key, not the payment id. Razorpay enforces
+        # uniqueness on reference_id, and a payment id is stable across attempts —
+        # so `arc_{payment_id}` collided on the second attempt against the same
+        # failure and Razorpay refused the request. The idempotency key already
+        # encodes (event, action, attempt_no), which is exactly the granularity at
+        # which a distinct link should exist.
         return self.create_payment_link(
             amount_paise=amount_paise,
-            reference=f"arc_{payment_id or idempotency_key}",
+            reference=idempotency_key,
             idempotency_key=idempotency_key,
             context=context,
         )

@@ -25,8 +25,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ARC_DB_PATH", str(tmp_path / "api.db"))
     monkeypatch.setenv("ARC_ADMIN_TOKEN", TOKEN)
     monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", WEBHOOK_SECRET)
-    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "")
+    monkeypatch.setenv("LLM_API_KEY", "")
 
     import arc.api as api
 
@@ -312,8 +312,8 @@ def test_end_to_end_batch_produces_a_coherent_evaluation(tmp_path, monkeypatch):
     reported numbers to mean anything.
     """
     monkeypatch.setenv("ARC_DB_PATH", str(tmp_path / "e2e.db"))
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
-    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "")
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "")
 
     from arc.config import load_settings
     from arc.diagnose.scorer import RecoverabilityScorer
@@ -383,7 +383,7 @@ def test_end_to_end_batch_produces_a_coherent_evaluation(tmp_path, monkeypatch):
 def test_replaying_the_same_batch_is_idempotent(tmp_path, monkeypatch):
     """A re-delivered batch must not double-spend or double-count."""
     monkeypatch.setenv("ARC_DB_PATH", str(tmp_path / "replay.db"))
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "")
 
     from arc.config import load_settings
     from arc.diagnose.scorer import RecoverabilityScorer

@@ -106,8 +106,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("ARC_DB_PATH", str(tmp_path / "api.db"))
     monkeypatch.setenv("ARC_ADMIN_TOKEN", TOKEN)
     monkeypatch.setenv("RAZORPAY_WEBHOOK_SECRET", WEBHOOK_SECRET)
-    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("RAZORPAY_KEY_ID", "")
+    monkeypatch.setenv("LLM_API_KEY", "")
 
     import arc.api as api
 

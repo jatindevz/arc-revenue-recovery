@@ -357,6 +357,64 @@ that survive review are the ones your test fixtures are too well-behaved to reac
 
 ---
 
+## 12. The real gateway broke three things in ten minutes
+
+Test-mode credentials arrived, so `RazorpayTestGateway` made its first ever HTTP
+call. It worked — a real payment link came back on the first try. Then a 30-event
+batch went through it and found three defects that eighteen months of mock runs
+never could.
+
+**A stable reference collided with itself.** The adapter built Razorpay's
+`reference_id` as `arc_{payment_id}`. A payment id is stable across attempts, so
+the second recovery attempt against the same failure reused a reference Razorpay
+already held, and the API refused it: *"payment link with given reference_id
+already exists"*. Fixed by keying on the idempotency key, which already encodes
+(event, action, attempt) — exactly the granularity at which a distinct link should
+exist.
+
+**And that refusal was being recorded as a failed recovery.** Worse than the
+collision. A duplicate reference means a link for this attempt *already exists* —
+the customer has been contacted. Reporting it as a failure told the operator the
+opposite of the truth. It now resolves as a success with a distinguishing
+`provider_ref`, which is the same conflation as §11's LLM labels: three outcomes
+sharing two names.
+
+**Retrying a self-inflicted burst does not help.** Razorpay throttled the batch.
+Adding bounded jittered backoff on 429 — the obvious fix — barely moved the
+numbers: still three of five actions lost. The reason is that a 429 on call *N* is
+information about calls *N+1* onward, and I was discarding it. Every remaining
+action charged into the same wall and burned its retries there.
+
+So I measured instead of guessing. Six sequential payment links at 1.5s spacing:
+five 200s — the fifth taking 5.8 seconds, the usual sign of an approaching limit —
+then 429 with `retry-after: 3`. No `X-RateLimit-*` headers, and no published
+per-endpoint figure to code against.
+
+The fix is an adaptive interval rather than a tuned constant. A rejection doubles
+the floor between outbound calls; sustained success decays it back down. The client
+discovers the limit instead of asserting one, which also means it keeps working if
+Razorpay changes it. Gateway actions went from 2 of 5 succeeding to **6 of 6**,
+with 17 rejections absorbed rather than lost.
+
+### The test suite started calling Razorpay
+
+The worst part of this episode, found only because the suite went from 31 seconds
+to over 400.
+
+Fixtures had been clearing credentials with `monkeypatch.delenv`. But
+`load_dotenv` fills a key only when it is *absent* from `os.environ` — so deleting
+the variable did not hide the credential, it invited `.env` to supply one. The
+moment a real `rzp_test_` key existed, every test that called `load_settings()`
+built the real gateway and made real HTTP requests, with the new pacing dutifully
+sleeping between them.
+
+Blanking the variables instead of deleting them fixes the immediate path. The
+structural fix is an autouse fixture that patches `httpx.post` and `httpx.get` to
+raise, so any *other* route to the network fails loudly rather than quietly
+billing an account. A test suite that can reach a payment API is not a test suite.
+
+---
+
 ## What was verified from a clean clone
 
 Because "it works on my machine" is not a claim. After publishing, I cloned the
@@ -391,10 +449,13 @@ Stating this rather than letting a reviewer discover it.
   in the environment I built this in. The Python entry points they invoke are all
   exercised by the test suite and by `make demo`, but the image itself is
   unverified. If it fails, it will fail on something mundane.
-- **The `RazorpayTestGateway` HTTP path has never run against Razorpay.** No
-  test-mode credentials were available, so that adapter is written against the
-  documented API and exercised only by the live-key refusal test. The default path
-  — the deterministic simulator — is what every run and every test uses.
+- **The `RazorpayTestGateway` HTTP path has now run against Razorpay**, and §12
+  covers what that found. Verified: authentication, payment-link creation,
+  idempotency-key headers, duplicate-reference handling, throttling and recovery
+  from it. Still unverified against the real API: the `order.paid` outcome webhook
+  arriving back from Razorpay to close a recovery loop, because that needs a
+  customer to actually pay a test link, and nothing in this repo will do that on
+  someone's behalf.
 - **The compliance constants are sourced to varying degrees.**
   `docs/COMPLIANCE.md` marks each one, and the unverified ones are marked
   unverified rather than presented as settled.

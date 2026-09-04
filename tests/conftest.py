@@ -19,13 +19,44 @@ from arc.store import Store
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
+# Credentials are blanked rather than deleted, and that distinction is load
+# bearing. `load_dotenv` fills a key only when it is absent from `os.environ`, so
+# `monkeypatch.delenv` does not hide a credential — it invites `.env` to supply
+# one. The moment a real `rzp_test_` key was added to `.env`, tests that called
+# `load_settings()` began constructing the real gateway and making real HTTP
+# requests to Razorpay. An empty string is present-but-unconfigured, which is what
+# was actually meant.
+BLANKED = ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "LLM_API_KEY", "LLM_BASE_URL")
+
+
+@pytest.fixture(autouse=True)
+def no_credentials_and_no_network(monkeypatch):
+    """Every test runs credential-free, and cannot reach a payment API.
+
+    The autouse guard is the structural half: blanking the variables prevents the
+    known path to a real call, and patching the transport means any *other* path
+    fails loudly instead of quietly billing someone's account and slowing the
+    suite to a crawl.
+    """
+    for name in BLANKED:
+        monkeypatch.setenv(name, "")
+
+    import httpx
+
+    def refuse(*args, **kwargs):
+        target = args[0] if args else kwargs.get("url", "<unknown>")
+        raise AssertionError(
+            f"a test attempted a real HTTP request to {target}. Tests must not "
+            "reach the network; use a fake transport or the MockGateway."
+        )
+
+    monkeypatch.setattr(httpx, "post", refuse)
+    monkeypatch.setattr(httpx, "get", refuse)
+
 
 @pytest.fixture
 def settings(tmp_path, monkeypatch):
     monkeypatch.setenv("ARC_DB_PATH", str(tmp_path / "test.db"))
-    monkeypatch.delenv("RAZORPAY_KEY_ID", raising=False)
-    monkeypatch.delenv("RAZORPAY_KEY_SECRET", raising=False)
-    monkeypatch.delenv("LLM_API_KEY", raising=False)
     return load_settings(load_env=False)
 
 

@@ -69,7 +69,13 @@ neither, the LLM layer falls back to a deterministic stub and the gateway to a
 simulator, and every command above still works. A live `rzp_live_` key is
 rejected at startup.
 
-Other entry points: `make test` (207 tests), `make compare` (does the AI earn its
+With a `rzp_test_` key configured the gateway chip in the console turns green and
+reads `razorpay_test`: payment links are created by real HTTP against Razorpay's
+API, with adaptive pacing because Razorpay throttles and publishes no rate-limit
+headers. No money can move — live keys are refused, and the recovery path creates
+a payment link rather than re-debiting a stored token.
+
+Other entry points: `make test` (231 tests), `make compare` (does the AI earn its
 keep?), `make ingest FILE=…` (run it over a real payments export),
 `make replay ID=pay_...` (reconstruct one past decision),
 `make verify` (recompute the audit chain), `make doctor` (what is configured).
@@ -100,7 +106,7 @@ default environment is synthetic and what would have to be true to replace it.
 Every claim on this page is checkable from a clean clone. These are the checks,
 in the order worth running them.
 
-**1. The test suite.** 207 tests, no network, no credentials.
+**1. The test suite.** 231 tests, no network, no credentials.
 
 ```bash
 make test
@@ -113,6 +119,13 @@ still cannot unlock a debit that the pre-notification rule forbids.
 `tests/test_gates.py` asserts one specific reason code per gate, plus two
 structural tests that fail if a gate is ever added without a reason code or if
 evaluation starts short-circuiting.
+
+An autouse fixture patches `httpx` to raise, so the suite physically cannot reach
+a payment API. That guard exists because it was once needed: fixtures cleared
+credentials with `monkeypatch.delenv`, but `load_dotenv` fills a key only when it
+is *absent* from the environment — so deleting the variable invited `.env` to
+supply a real one, and the tests quietly started calling Razorpay. See
+`docs/POSTMORTEM.md` §12.
 
 **2. The audit chain is not decorative.**
 
@@ -429,5 +442,5 @@ src/arc/
   simulate/     event generator, randomised-exploration history
   store/        schema, migrations, hash-chained audit log
   api.py        HTTP service        console.py  operator console      cli.py  commands
-tests/          207 tests
+tests/          231 tests
 ```
