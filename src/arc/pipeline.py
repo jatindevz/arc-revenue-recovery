@@ -86,10 +86,38 @@ def diagnose(ctx: RunContext, event: FailureEvent) -> Diagnosis:
     if diagnosis.failure_class is not FailureClass.UNKNOWN:
         return _attach_score(ctx, event, diagnosis)
 
+    if not _has_error_signal(event):
+        # Nothing to classify. Real exports contain rows where every error field
+        # is blank, and asking a language model to infer a root cause from four
+        # empty strings spends money to produce a guess. Straight to a human.
+        return replace(
+            diagnosis,
+            source="no_error_signal",
+            needs_human=True,
+            rationale=(
+                "the record carries no error code, reason, step or description; "
+                "there is nothing to classify"
+            ),
+        )
+
     diagnosis = classify_with_llm(
         ctx.llm, event, taxonomy_version=ctx.matcher.version, store=ctx.store
     )
     return _attach_score(ctx, event, diagnosis)
+
+
+def _has_error_signal(event: FailureEvent) -> bool:
+    """True when there is any error text at all worth sending to a model."""
+    return any(
+        (value or "").strip()
+        for value in (
+            event.error_code,
+            event.error_reason,
+            event.error_step,
+            event.error_source,
+            event.error_description,
+        )
+    )
 
 
 def _attach_score(ctx: RunContext, event: FailureEvent, diagnosis: Diagnosis) -> Diagnosis:

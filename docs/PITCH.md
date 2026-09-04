@@ -159,7 +159,7 @@ bounded-money-actions clause of the track bar.
 > once promoted the model is never asked about that signature again. Its job is to
 > make itself redundant.
 >
-> Clone it, `make demo`, no credentials needed. 168 tests. Everything I've claimed
+> Clone it, `make demo`, no credentials needed. 207 tests. Everything I've claimed
 > is a command you can run.
 
 ---

@@ -22,6 +22,7 @@ help:
 	@echo "  make train       fit the recoverability scorer (temporal split)"
 	@echo "  make run         run a recovery batch (EVENTS=$(EVENTS))"
 	@echo "  make compare     ARC vs a rules-only baseline on the same batch"
+	@echo "  make ingest FILE= run the pipeline over a real payments export"
 	@echo "  make serve       start the API + operator console on :$(PORT)"
 	@echo "  make test        run the test suite"
 	@echo "  make doctor      show what is configured and validate it"
@@ -62,6 +63,11 @@ demo: models/recoverability.pkl
 .PHONY: compare
 compare: models/recoverability.pkl
 	$(PY) -m arc.cli compare --events $(EVENTS)
+
+.PHONY: ingest
+ingest: models/recoverability.pkl
+	@test -n "$(FILE)" || (echo "usage: make ingest FILE=path/to/export.csv" && exit 1)
+	$(PY) -m arc.cli ingest $(FILE)
 
 .PHONY: serve
 serve: setup

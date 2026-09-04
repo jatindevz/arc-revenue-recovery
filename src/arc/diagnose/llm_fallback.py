@@ -132,9 +132,21 @@ def classify_with_llm(
         return unresolved
 
     before = client.usage.prompt_tokens + client.usage.completion_tokens
+    errors_before = client.usage.errors
+    denials_before = client.usage.budget_denials
     parsed = client.complete_json(build_prompt(event), temperature=0.0, max_tokens=200)
     spent = (client.usage.prompt_tokens + client.usage.completion_tokens) - before
     if not parsed:
+        # "The call never completed" and "the model answered badly" are different
+        # operational problems and must not share a label. An operator seeing a
+        # wall of `llm_rejected` will go and tune the prompt; if the real cause is
+        # an expired API key or an exhausted budget, that is wasted work on a
+        # signal that was lying. The counters distinguish them, so the source
+        # does too.
+        if client.usage.errors > errors_before:
+            return replace(unresolved, source="llm_unavailable", llm_tokens=spent)
+        if client.usage.budget_denials > denials_before:
+            return replace(unresolved, source="llm_budget_exhausted", llm_tokens=spent)
         return replace(unresolved, llm_tokens=spent)
 
     label = str(parsed.get("label", "")).strip().lower()

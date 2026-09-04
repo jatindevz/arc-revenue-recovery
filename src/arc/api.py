@@ -24,6 +24,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -39,6 +40,7 @@ from arc.diagnose.scorer import RecoverabilityScorer
 from arc.diagnose.taxonomy import validate_taxonomy
 from arc.measure.evaluate import Observation, evaluate
 from arc.pipeline import Downtime, RunContext, build_run_context, process_webhook, run_batch
+from arc.ratelimit import RateLimiter, from_config
 from arc.store import Store, utcnow
 
 logger = logging.getLogger("arc.api")
@@ -62,16 +64,38 @@ class ServiceState:
     settings: Settings
     store: Store
     scorer: RecoverabilityScorer
+    limiter: RateLimiter = field(default_factory=lambda: from_config(None))
     lock: threading.RLock = field(default_factory=threading.RLock)
     jobs: dict[str, dict[str, Any]] = field(default_factory=dict)
     counters: dict[str, int] = field(default_factory=dict)
     kill_switch: bool = False
     customer_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
     downtimes: list[Downtime] = field(default_factory=list)
+    seen_event_ids: OrderedDict[str, int] = field(default_factory=OrderedDict)
 
     def bump(self, name: str, by: int = 1) -> None:
         with self.lock:
             self.counters[name] = self.counters.get(name, 0) + by
+
+    def note_delivery(self, razorpay_event_id: str | None) -> int:
+        """Count deliveries per Razorpay event id and return the new count.
+
+        A byte-identical replay is already harmless — the derived idempotency key
+        and its unique index mean no second action can be written. What is missing
+        without this is *visibility*: a replay and an ordinary at-least-once retry
+        are both absorbed silently, so an operator cannot tell 200 legitimate
+        retries from 200 attempts to replay one captured payload. Bounded to the
+        most recent ids so a long-running process cannot grow this without limit.
+        """
+        if not razorpay_event_id:
+            return 0
+        with self.lock:
+            count = self.seen_event_ids.get(razorpay_event_id, 0) + 1
+            self.seen_event_ids[razorpay_event_id] = count
+            self.seen_event_ids.move_to_end(razorpay_event_id)
+            while len(self.seen_event_ids) > 10_000:
+                self.seen_event_ids.popitem(last=False)
+            return count
 
 
 STATE: ServiceState | None = None
@@ -87,10 +111,12 @@ def _build_state() -> ServiceState:
     settings = load_settings()
     store = Store(settings.db_path)
     scorer = RecoverabilityScorer.load(MODEL_PATH)
+    service_cfg = settings.policy.get("service") if isinstance(settings.policy, dict) else None
     return ServiceState(
         settings=settings,
         store=store,
         scorer=scorer,
+        limiter=from_config(service_cfg if isinstance(service_cfg, dict) else None),
         kill_switch=settings.kill_switch,
     )
 
@@ -158,6 +184,73 @@ app = FastAPI(
     openapi_url="/admin/openapi.json",
     lifespan=lifespan,
 )
+
+
+# -- throttling ---------------------------------------------------------------
+def _zone_for(path: str) -> str | None:
+    """Classify a path into a rate-limit zone, or None to exempt it.
+
+    ``/healthz`` and ``/readyz`` are exempt on purpose: a load balancer polls them
+    at a fixed rate and cannot present a credential, so throttling them would let
+    a traffic spike mark the service unhealthy and pull it out of rotation. The
+    console itself (``/``) is exempt for the same reason a static asset would be —
+    it holds no data and one operator loading a page is not the abuse case.
+    """
+    if path in {"/healthz", "/readyz", "/", "/favicon.ico"}:
+        return None
+    if path.startswith("/webhooks/"):
+        return "webhook"
+    if path.startswith("/admin/") or path.startswith("/metrics"):
+        return "admin"
+    return None
+
+
+def _client_key(request: Request) -> str:
+    """Identify the caller for throttling.
+
+    ``X-Forwarded-For`` is read but only its first hop, and only because ARC is
+    expected to sit behind a reverse proxy in any real deployment — without it
+    every request would appear to come from the proxy and share one bucket. This
+    header is client-controlled and therefore spoofable; that is acceptable for
+    throttling, where the worst case is an attacker giving themselves a fresh
+    bucket, and unacceptable for anything authorising an action. Nothing in ARC
+    authorises on it.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    client = request.client
+    return client.host if client else "unknown"
+
+
+@app.middleware("http")
+async def throttle(request: Request, call_next):
+    zone = _zone_for(request.url.path)
+    if zone is None:
+        return await call_next(request)
+
+    st = STATE
+    if st is None:  # pragma: no cover - only before lifespan completes
+        return await call_next(request)
+
+    verdict = st.limiter.check(zone, _client_key(request))
+    if not verdict.allowed:
+        st.bump(f"throttled_{zone}")
+        return JSONResponse(
+            {
+                "detail": f"rate limit exceeded for the {zone} surface",
+                "limit_per_minute": verdict.limit,
+                "retry_after_seconds": verdict.retry_after_seconds,
+            },
+            status_code=429,
+            headers={"Retry-After": str(verdict.retry_after_seconds)},
+        )
+
+    response = await call_next(request)
+    if verdict.remaining >= 0:
+        response.headers["X-RateLimit-Limit"] = str(verdict.limit)
+        response.headers["X-RateLimit-Remaining"] = str(verdict.remaining)
+    return response
 
 
 # -- auth ---------------------------------------------------------------------
@@ -309,6 +402,17 @@ async def razorpay_webhook(
         return JSONResponse({"accepted": False, "reason": "malformed json"}, status_code=200)
 
     st.bump("webhook_accepted")
+    deliveries = st.note_delivery(x_razorpay_event_id)
+    if deliveries > 1:
+        # Not an error and not blocked: at-least-once delivery makes repeats
+        # ordinary. Recorded separately so an operator can distinguish Razorpay
+        # retrying from someone replaying one captured payload at volume.
+        st.bump("webhook_repeat_delivery")
+        st.store.audit(
+            "webhook_repeat_delivery",
+            {"razorpay_event_id": x_razorpay_event_id, "delivery_count": deliveries},
+            actor="webhook",
+        )
     event_name = payload.get("event", "")
     if event_name not in {"payment.failed", "subscription.charged.failed", "order.paid"}:
         st.store.audit("webhook_ignored", {"event": event_name}, actor="webhook")

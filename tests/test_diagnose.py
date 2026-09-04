@@ -254,3 +254,90 @@ def test_call_budget_is_enforced_in_process():
     out = LLMClient.complete(llm, [{"role": "user", "content": "x"}], use_cache=False)
     assert out is None
     assert llm.usage.budget_denials == 1
+
+
+# -- the three ways a model answer can be missing are three different signals --
+class FailingLLM(ScriptedLLM):
+    """A provider that will not answer: expired key, 429, 5xx."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+    def complete_json(self, *args, **kwargs):
+        self.usage.errors += 1
+        return None
+
+
+class BudgetDeniedLLM(ScriptedLLM):
+    """The in-process call budget refusing the call."""
+
+    def __init__(self) -> None:
+        super().__init__(None)
+
+    def complete_json(self, *args, **kwargs):
+        self.usage.budget_denials += 1
+        return None
+
+
+def test_a_provider_failure_is_labelled_unavailable_not_rejected(make_event, store):
+    """`llm_rejected` should mean the model answered and we refused the answer.
+
+    Labelling a transport failure the same way sends an operator to tune a prompt
+    when the real problem is an expired key. Found by running a real export
+    through `arc ingest` against a provider that had run out of quota.
+    """
+    diag = classify_with_llm(
+        FailingLLM(),
+        make_event(error_reason="nach_return_arn_09"),
+        taxonomy_version="t",
+        store=store,
+    )
+    assert diag.source == "llm_unavailable"
+    assert diag.needs_human is True
+
+
+def test_an_exhausted_budget_has_its_own_label(make_event, store):
+    diag = classify_with_llm(
+        BudgetDeniedLLM(),
+        make_event(error_reason="nach_return_arn_09"),
+        taxonomy_version="t",
+        store=store,
+    )
+    assert diag.source == "llm_budget_exhausted"
+    assert diag.needs_human is True
+
+
+def test_an_unparseable_answer_is_still_a_rejection(make_event, store):
+    """The call completed and the model produced something unusable. That *is* a
+    rejection, and must stay distinguishable from the two cases above."""
+    diag = classify_with_llm(
+        ScriptedLLM("this is not json"),
+        make_event(error_reason="nach_return_arn_09"),
+        taxonomy_version="t",
+        store=store,
+    )
+    assert diag.source == "llm_rejected"
+    assert diag.needs_human is True
+
+
+def test_no_model_is_called_when_there_is_no_error_signal_at_all(settings, store, make_event):
+    """A real export contains rows where every error field is blank.
+
+    Asking a model to infer a root cause from four empty strings spends money to
+    produce a guess. The event goes to a human without a call being made.
+    """
+    from arc.pipeline import build_run_context, diagnose
+
+    llm = ScriptedLLM('{"label":"insufficient_funds","confidence":0.99,"rationale":"r"}')
+    ctx = build_run_context(settings, store, llm=llm)
+    blank = replace(
+        make_event(error_reason="", error_code=""),
+        error_description="",
+        error_source="",
+        error_step="",
+    )
+
+    diag = diagnose(ctx, blank)
+    assert diag.source == "no_error_signal"
+    assert diag.needs_human is True
+    assert llm.prompts == [], "the model must not be consulted with nothing to classify"

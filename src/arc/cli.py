@@ -377,6 +377,97 @@ def cmd_reply(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ingest(args: argparse.Namespace) -> int:
+    """Run the pipeline over a real export instead of generated events.
+
+    This command deliberately does **not** print a lift figure, and that absence is
+    the point. With generated data the environment resolves each attempt, so a
+    recovery rate exists the moment the batch ends. With real data nobody knows yet
+    whether the money came back — the outcome arrives days later as its own
+    webhook. Printing a lift here would mean inventing outcomes, which is the exact
+    dishonesty the holdout arm exists to prevent.
+
+    What it does print is everything that *is* known at decision time: how each
+    failure was diagnosed and by which layer, what was chosen, what was suppressed
+    and by which rule, the arm split, and the committed spend.
+    """
+    from arc.detect.ingest import IngestError, read
+    from arc.diagnose.scorer import RecoverabilityScorer
+    from arc.pipeline import build_run_context, run_batch
+    from arc.store import Store
+
+    settings = _load_settings()
+    path = Path(args.path)
+    try:
+        payloads, report = read(path)
+    except IngestError as exc:
+        print(f"\n  cannot ingest {path}: {exc}\n")
+        return 2
+
+    print(f"\n  read {report.rows_read} rows from {path.name} -> {report.events} failure events")
+    if report.skipped_non_failures:
+        print(f"  skipped {report.skipped_non_failures} rows that were not failures")
+    if report.missing_error_reason:
+        print(
+            f"  {report.missing_error_reason} rows carry no error reason; these will "
+            "resolve to human review rather than a guessed diagnosis"
+        )
+
+    store = Store(settings.db_path)
+    scorer = RecoverabilityScorer.load(MODEL_PATH) if MODEL_PATH.exists() else RecoverabilityScorer(None, {})
+    now = datetime.now(timezone.utc)
+    ctx = build_run_context(settings, store, scorer=scorer, now=now)
+
+    run_id = f"ingest_{uuid.uuid4().hex[:10]}"
+    result = run_batch(ctx, payloads, run_id=run_id, simulate=False)
+
+    print(f"\n  run {run_id}   policy {settings.policy_version}   gateway {settings.gateway_mode()}")
+    print(f"\n  -- DIAGNOSED BY --------------------------------------------------")
+    # Read back from the store rather than from observations: an observation only
+    # exists once an outcome is known, and on real data no outcome exists yet.
+    event_ids = [d.event_id for d in result.decisions]
+    sources: dict[str, int] = {}
+    if event_ids:
+        placeholders = ",".join("?" for _ in event_ids)
+        rows = store.query(
+            f"SELECT source, COUNT(*) AS n FROM diagnoses WHERE event_id IN ({placeholders})"
+            " GROUP BY source ORDER BY n DESC",
+            tuple(event_ids),
+        )
+        sources = {str(r["source"]): int(r["n"]) for r in rows}
+    for name, count in sources.items():
+        print(f"    {name:<34} {count:>5}")
+
+    print(f"\n  -- ACTIONS CHOSEN ------------------------------------------------")
+    for name, count in sorted(result.action_counts.items(), key=lambda kv: -kv[1]):
+        print(f"    {name:<34} {count:>5}")
+
+    print(f"\n  -- SUPPRESSED, AND BY WHICH RULE ---------------------------------")
+    for name, count in sorted(result.reason_counts.items(), key=lambda kv: -kv[1]):
+        if name == "ev_positive":
+            continue
+        print(f"    {name:<34} {count:>5}")
+
+    committed = sum(d.expected_cost_paise for d in result.decisions)
+    treatment = sum(1 for d in result.decisions if d.arm.value == "treatment")
+    control = len(result.decisions) - treatment
+    print(f"\n  -- COMMITTED -----------------------------------------------------")
+    print(f"    treatment / holdout control        {treatment} / {control}")
+    print(f"    spend committed                    Rs {committed / 100:,.2f}")
+
+    print(
+        "\n  No lift figure is printed. Outcomes are not known at decision time on\n"
+        "  real data; they arrive later as their own webhooks. Point Razorpay's\n"
+        "  webhook at /webhooks/razorpay to close the loop, then the same holdout\n"
+        "  arithmetic in `arc run` produces a measured incremental number."
+    )
+
+    ok, problem = store.verify_audit_chain()
+    print(f"\n  audit chain: {'VERIFIED' if ok else 'BROKEN — ' + str(problem)}\n")
+    store.close()
+    return 0 if ok else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """Report what is configured, without printing any secret."""
     settings = _load_settings()
@@ -458,6 +549,10 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("doctor", help="show configuration and validate it")
     p.set_defaults(func=cmd_doctor)
+
+    p = sub.add_parser("ingest", help="run the pipeline over a real payments export")
+    p.add_argument("path", help="path to a .csv dashboard export or .jsonl of webhook bodies")
+    p.set_defaults(func=cmd_ingest)
 
     p = sub.add_parser("serve", help="run the HTTP service")
     p.add_argument("--host", default="127.0.0.1")

@@ -310,3 +310,26 @@ safety:
   kill_switch: false
   require_live_key_rejection: true    # an rzp_live_ key aborts startup, always
   max_events_per_batch: 5000
+
+# -----------------------------------------------------------------------------
+# HTTP surface limits.
+#
+# Set well above one merchant's real webhook volume on purpose. A limiter that
+# trips during normal operation teaches operators to switch it off, which is
+# worse than not having one. These exist for two specific cases: a signed
+# webhook replayed at line rate (harmless per-event thanks to idempotency, but
+# unbounded work), and a leaked admin token being used to enumerate customer
+# records. Liveness probes are exempt in code, not here, because a config typo
+# must not be able to throttle a health check.
+#
+# In-process counters. Honest only because ARC is single-node; a multi-node
+# deployment needs shared state and this block would be misleading.
+# -----------------------------------------------------------------------------
+service:
+  rate_limits:
+    webhook:
+      requests: 3000
+      window_seconds: 60
+    admin:
+      requests: 600
+      window_seconds: 60

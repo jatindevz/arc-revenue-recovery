@@ -69,9 +69,29 @@ neither, the LLM layer falls back to a deterministic stub and the gateway to a
 simulator, and every command above still works. A live `rzp_live_` key is
 rejected at startup.
 
-Other entry points: `make test` (168 tests), `make compare` (does the AI earn its
-keep?), `make replay ID=pay_...` (reconstruct one past decision),
+Other entry points: `make test` (207 tests), `make compare` (does the AI earn its
+keep?), `make ingest FILE=…` (run it over a real payments export),
+`make replay ID=pay_...` (reconstruct one past decision),
 `make verify` (recompute the audit chain), `make doctor` (what is configured).
+
+### Or run it on real data
+
+```bash
+make ingest FILE=data/samples/razorpay_payments_export.csv
+```
+
+Point it at a Razorpay dashboard export (`.csv`) or captured webhook bodies
+(`.jsonl`) and the same pipeline runs over real failures. Email addresses and
+notes are dropped at the boundary; phone numbers are stored only as a SHA-256
+digest. Rows with no error detail resolve to `no_error_signal` and go to a human
+rather than being handed to a model to guess at.
+
+That command deliberately prints **no lift figure**. On real data the outcome is
+not known at decision time — it arrives days later as its own webhook — so a lift
+number there would mean inventing outcomes. It reports what is known: the
+diagnosis breakdown by layer, what was chosen, what was suppressed and by which
+rule, the arm split, and committed spend. `docs/DATASET.md` explains why the
+default environment is synthetic and what would have to be true to replace it.
 
 ---
 
@@ -80,7 +100,7 @@ keep?), `make replay ID=pay_...` (reconstruct one past decision),
 Every claim on this page is checkable from a clean clone. These are the checks,
 in the order worth running them.
 
-**1. The test suite.** 168 tests, no network, no credentials.
+**1. The test suite.** 207 tests, no network, no credentials.
 
 ```bash
 make test
@@ -367,7 +387,17 @@ security bar.
   outbox is a terminal sink you can read.
 - **No real customer data.** Fixtures are synthetic. Phone numbers are stored as
   SHA-256 digests, so a leaked database yields nothing contactable, and nothing
-  identifying goes into an LLM prompt.
+  identifying goes into an LLM prompt. When you ingest a real export, email
+  addresses and free-text notes are dropped at the boundary rather than stored and
+  forgotten about.
+- **Both authenticated surfaces are throttled.** A signed webhook replayed at line
+  rate cannot cause a second action — the derived idempotency key and its unique
+  index prevent that — but it can cause unbounded *work*, because every delivery is
+  parsed, diagnosed, scored and written to the audit chain before the duplicate is
+  recognised. And a single static admin token, which is what this ships with, needs
+  something between a leak and someone enumerating every customer record at line
+  rate. Liveness probes are exempt in code, so the limiter cannot cause the outage
+  it exists to prevent.
 
 ---
 
@@ -376,6 +406,7 @@ security bar.
 | | |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | stage-by-stage walkthrough, data model, the decisions and their alternatives |
+| [docs/DATASET.md](docs/DATASET.md) | what the data is, every ground-truth constant and whether it is sourced or assumed, and how to run it on real data |
 | [docs/AI_JUDGMENT.md](docs/AI_JUDGMENT.md) | every place a model is and is not used, with the reasoning |
 | [docs/COMPLIANCE.md](docs/COMPLIANCE.md) | each gate, the rule it encodes, and how well-sourced that rule is |
 | [docs/EVALUATION.md](docs/EVALUATION.md) | experiment design, model calibration, what would falsify the result |
@@ -398,5 +429,5 @@ src/arc/
   simulate/     event generator, randomised-exploration history
   store/        schema, migrations, hash-chained audit log
   api.py        HTTP service        console.py  operator console      cli.py  commands
-tests/          168 tests
+tests/          207 tests
 ```
