@@ -78,7 +78,21 @@ code,.mono{font-family:var(--mono);font-size:12px}
 .tag.llm{border-color:#5a3d8a;color:#c9a8ff}
 .tag.rule{border-color:#1f6f3f;color:#7ee2a8}
 .scroll{max-height:420px;overflow:auto;border:1px solid var(--line);border-radius:10px;
-  background:var(--panel)}
+  background:var(--panel);scrollbar-gutter:stable}
+/* Minimal scrollbars. The platform default is a wide light-grey bar that reads as
+   a rendering bug on a dark panel, and on a page this dense there are up to six of
+   them visible at once. Firefox gets the standard two-property form; Chromium and
+   Safari need the vendor pseudo-elements, which are additive rather than a
+   fallback — both blocks are required for full coverage. `scrollbar-gutter:stable`
+   above reserves the track so a table does not shift sideways when rows arrive and
+   the bar appears. */
+*{scrollbar-width:thin;scrollbar-color:#333b47 transparent}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:#333b47;border-radius:5px;
+  border:2px solid transparent;background-clip:content-box}
+::-webkit-scrollbar-thumb:hover{background:#48525f;background-clip:content-box}
+::-webkit-scrollbar-corner{background:transparent}
 .bar{height:7px;border-radius:4px;background:#21262d;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--acc);transition:width .25s}
 .note{font-size:12px;color:var(--dim);line-height:1.55}
@@ -89,9 +103,15 @@ code,.mono{font-family:var(--mono);font-size:12px}
 dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--ink);
   padding:0;max-width:960px;width:94vw;max-height:88vh}
 dialog::backdrop{background:rgba(0,0,0,.72)}
+/* Flex only while open, because `dialog` relies on display:none when closed.
+   The body was previously sized with calc(88vh - 60px), which assumed a
+   single-line header — on a narrow window the title wraps, the head grows past
+   60px, and the last rows of a decision trace fall outside the dialog with no
+   way to reach them. Letting flex distribute the height removes the assumption. */
+dialog[open]{display:flex;flex-direction:column}
 .dlg-head{display:flex;gap:12px;align-items:center;padding:14px 18px;
-  border-bottom:1px solid var(--line);position:sticky;top:0;background:var(--panel)}
-.dlg-body{padding:18px;overflow:auto;max-height:calc(88vh - 60px)}
+  border-bottom:1px solid var(--line);background:var(--panel);flex:0 0 auto}
+.dlg-body{padding:18px;overflow:auto;flex:1 1 auto;min-height:0}
 .trace{font-family:var(--mono);font-size:12px;white-space:pre-wrap;color:var(--dim)}
 .gate{color:var(--neg)}
 #gate{max-width:520px;margin:60px auto}
