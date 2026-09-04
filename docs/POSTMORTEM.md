@@ -321,6 +321,42 @@ README now says which value wins.
 
 ---
 
+## 11. Real-shaped data found two bugs the generated data could not
+
+The generator produces well-formed events, because I wrote it. A Razorpay
+dashboard export does not. Building `arc ingest` and pointing it at a realistic
+120-row export surfaced two defects immediately, both in code that had been
+passing its tests for days.
+
+**A row with no error detail was being sent to the LLM.** Real exports contain
+rows where `error_code`, `error_reason`, `error_step` and `error_source` are all
+blank — the payment failed and nothing recorded why. The taxonomy correctly missed,
+so the event fell through to the model, which was handed the signature `-|-|-|-`
+and asked to infer a root cause from four empty strings. It abstained every time,
+which is the right answer, but the calls were billed. Fifteen of 99 events on that
+file. Fixed with an explicit `no_error_signal` source that goes straight to human
+review without a call. The generated data never exercised this because every event
+it makes has an error reason.
+
+**A provider failure and a bad model answer shared one label.** While testing the
+above, my LLM key ran out of quota and started returning 429 then 403. Thirty-three
+events came back labelled `llm_rejected` — which reads as "the model answered and
+we refused the answer". An operator seeing that would go and tune the prompt. The
+real cause was an expired budget, and the fix was to top up an account.
+
+The irritating part is that the code already knew the distinction mattered. Two
+lines below the offending line is a comment I had written explaining that an
+abstention and an invalid label are *"different monitoring signals"* and must not
+be conflated. I had made exactly that argument, then left a third case — the call
+never completing — folded into one of the other two. Transport failures are now
+`llm_unavailable`, budget denials are `llm_budget_exhausted`, and `llm_rejected`
+means what it says.
+
+Both of these are the same lesson in a third costume, after §5 and §6: the defects
+that survive review are the ones your test fixtures are too well-behaved to reach.
+
+---
+
 ## What was verified from a clean clone
 
 Because "it works on my machine" is not a claim. After publishing, I cloned the
