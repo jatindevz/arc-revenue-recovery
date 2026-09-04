@@ -309,6 +309,16 @@ f-string I produced `customer[chr(99)+chr(117)+chr(115)+...]` instead of
 `customer["customer_id"]`. It worked and it was unreadable. Replaced with a named
 variable. Noting it because unreadable code that passes tests is still a defect.
 
+**I locked myself out of my own console.** `load_dotenv()` sets a key only if it is
+not already in `os.environ` — the exported environment wins, which is the correct
+precedence. But it means starting the server with an inline
+`ARC_ADMIN_TOKEN=$(openssl rand -hex 16)` silently shadows the token in `.env`,
+and the console's cached `sessionStorage` token from a previous run then 401s. The
+console handles this correctly: on a 401 it clears the stored token and returns to
+the gate. It was still confusing, because the failure looked like an auth bug in
+the API rather than two valid tokens for two different server instances. The
+README now says which value wins.
+
 ---
 
 ## What was verified from a clean clone

@@ -52,7 +52,10 @@ to promote them into the rulebook, and a per-event decision trace listing every
 candidate action with its expected value and the gates that fired.
 
 The admin surface refuses to start without that token, because it can trigger a
-batch. There is no default value and no way to disable the check.
+batch. There is no default value and no way to disable the check. If you also set
+`ARC_ADMIN_TOKEN` in `.env`, note that an exported shell variable wins — `.env`
+only fills in keys the environment has not already set — so pick one place and
+stay there, or the console will reject a token that looks right.
 
 Or with Docker:
 
