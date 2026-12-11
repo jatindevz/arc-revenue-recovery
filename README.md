@@ -1,5 +1,9 @@
 # ARC — Autonomous Recovery Controller
 
+For a code-first walkthrough of the complete event path, data model, commands,
+configuration, and recommended reading order, see
+[docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md).
+
 **Razorpay AI Buildathon · Track 03, AI Revenue Recovery**
 
 Failed payments and failed recurring debits are recoverable revenue that mostly
